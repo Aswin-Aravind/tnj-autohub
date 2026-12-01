@@ -1,0 +1,26 @@
+@import "tailwindcss";
+
+:root {
+  --tnj-black: #09090b;
+  --tnj-charcoal: #18181b;
+  --tnj-yellow: #facc15;
+  --tnj-yellow-hover: #eab308;
+  --tnj-white: #ffffff;
+  --tnj-surface: #f4f4f5;
+}
+
+body {
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  background-color: var(--tnj-surface);
+  color: var(--tnj-black);
+}
+
+/* Subtle custom scrollbar for horizontal nav on mobile/tablet */
+::-webkit-scrollbar {
+  height: 5px;
+  width: 6px;
+}
+::-webkit-scrollbar-thumb {
+  background: #d4d4d8;
+  border-radius: 9999px;
+}

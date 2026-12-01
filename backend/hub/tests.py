@@ -1,0 +1,703 @@
+from datetime import datetime, timedelta, timezone as dt_timezone
+from decimal import Decimal
+from django.core.management import call_command
+from django.test import TestCase
+from rest_framework.test import APIClient
+
+from hub.dsa_engine import (
+    BayCandidate,
+    BaySchedulerMinHeap,
+    DetailingStageDAG,
+    PlateAutocompleteTrie,
+    SlidingWindowRateLimiter,
+    plate_trie,
+)
+from hub.broadcast_services import dispatch_offer_campaign, process_queued_campaign_messages
+from hub.models import (
+    AttendanceRecord,
+    Bay,
+    ConsumableItem,
+    DamageIncident,
+    Employee,
+    JobCard,
+    OfferCampaign,
+    PayrollRecord,
+    SalaryAdvance,
+    ServiceItem,
+    ServicePrice,
+    ShopSettings,
+    Vehicle,
+    WarrantyRecord,
+    WhatsAppMessageLog,
+)
+
+
+class DSAEngineTests(TestCase):
+    def test_plate_trie_normalization_and_prefix_search(self):
+        trie = PlateAutocompleteTrie()
+        trie.insert("kl-07 ab 1234", {"registration_number": "KL07AB1234"})
+        trie.insert("KL07AC9999", {"registration_number": "KL07AC9999"})
+        trie.insert("KL05CD5678", {"registration_number": "KL05CD5678"})
+
+        kl07 = trie.search_prefix("kl-07")
+        self.assertEqual([r["registration_number"] for r in kl07], ["KL07AB1234", "KL07AC9999"])
+        self.assertEqual(trie.search_prefix("KL05")[0]["registration_number"], "KL05CD5678")
+        self.assertEqual(trie.search_prefix("MH01"), [])
+
+    def test_bay_scheduler_min_heap_selects_earliest_and_respects_equipment(self):
+        now = datetime(2026, 11, 30, 10, 0, tzinfo=dt_timezone.utc)
+        bays = [
+            BayCandidate(1, "Wash Bay 1", "WASH", False, False, now + timedelta(minutes=30)),
+            BayCandidate(2, "Wash Bay 2", "WASH", True, False, now + timedelta(minutes=45)),
+            BayCandidate(3, "Coating Booth", "COATING", False, True, None),
+        ]
+        # Regular wash picks earliest wash bay (Bay 1 at +30m)
+        best_wash = BaySchedulerMinHeap.select_best_bay(bays, now=now, preferred_bay_type="WASH")
+        self.assertEqual(best_wash.bay_id, 1)
+
+        # Underbody coating requires hydraulic lift -> must pick Bay 2
+        best_lift = BaySchedulerMinHeap.select_best_bay(
+            bays, now=now, preferred_bay_type="WASH", requires_lift=True
+        )
+        self.assertEqual(best_lift.bay_id, 2)
+
+        # Ceramic coating requires IR lamp -> must pick Bay 3
+        best_ir = BaySchedulerMinHeap.select_best_bay(
+            bays, now=now, preferred_bay_type="COATING", requires_ir_lamp=True
+        )
+        self.assertEqual(best_ir.bay_id, 3)
+
+    def test_detailing_stage_dag_blocks_skipped_steps(self):
+        order = DetailingStageDAG.topological_order()
+        self.assertEqual(order[0], "WASH_DECON")
+        self.assertEqual(order[-1], "FINAL_QC")
+
+        self.assertTrue(DetailingStageDAG.can_transition("WASH_DECON", "CLAY_PREP"))
+        self.assertFalse(DetailingStageDAG.can_transition("WASH_DECON", "COATING_APPLICATION"))
+        self.assertTrue(DetailingStageDAG.can_transition("COATING_APPLICATION", "IR_CURING"))
+
+    def test_sliding_window_rate_limiter(self):
+        limiter = SlidingWindowRateLimiter(max_requests=2, window_seconds=10.0)
+        self.assertTrue(limiter.allow(now=100.0))
+        self.assertTrue(limiter.allow(now=102.0))
+        self.assertFalse(limiter.allow(now=105.0))
+        self.assertEqual(limiter.remaining_quota(now=105.0), 0)
+        # After 100.0 expires (> 110.0), 1 slot opens
+        self.assertTrue(limiter.allow(now=110.1))
+
+
+class PhaseTwoAPIFlowTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        plate_trie.clear()
+        call_command("seed_hub")
+        self.wash_svc = ServiceItem.objects.get(code="full-body-washing")
+        self.addon_svc = ServiceItem.objects.get(code="engine-bay-degreasing")
+        self.ceramic_svc = ServiceItem.objects.get(code="ceramic-coating")
+        self.inspector = Employee.objects.filter(role=Employee.Role.INSPECTOR).first()
+
+    def test_health_and_swagger_endpoints(self):
+        self.assertEqual(self.client.get("/api/health/").status_code, 200)
+        self.assertEqual(self.client.get("/api/schema/").status_code, 200)
+        self.assertEqual(self.client.get("/api/docs/").status_code, 200)
+
+    def test_autocomplete_and_bay_recommendation(self):
+        resp = self.client.get("/api/vehicles/autocomplete/?q=kl-07")
+        self.assertEqual(resp.status_code, 200)
+        results = resp.json()["results"]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["registration_number"], "KL07AB1234")
+        self.assertFalse(results[0]["free_wash_eligible"])
+
+        rec = self.client.post(
+            "/api/bays/recommend/",
+            {"service_ids": [self.ceramic_svc.id]},
+            format="json",
+        )
+        self.assertEqual(rec.status_code, 200)
+        self.assertEqual(rec.json()["name"], "Coating Booth")
+
+    def test_sixth_wash_free_with_paid_addon_and_vehicle_lock(self):
+        # KL05CD5678 starts with 5 stamps (Hatchback): 6th base wash is FREE, addon still billed!
+        res = self.client.post(
+            "/api/jobs/",
+            {
+                "registration_number": "kl-05 cd 5678",
+                "owner_name": "Meera Joseph",
+                "whatsapp_number": "9895003344",
+                "vehicle_class": "HATCHBACK",
+                "service_ids": [self.wash_svc.id, self.addon_svc.id],
+                "belongings_acknowledged": True,
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201)
+        data = res.json()
+        self.assertTrue(data["is_free_loyalty_wash"])
+        self.assertEqual(Decimal(data["subtotal"]), Decimal("850.00"))
+        self.assertEqual(Decimal(data["loyalty_discount"]), Decimal("450.00"))
+        self.assertEqual(Decimal(data["total_amount"]), Decimal("400.00"))
+
+        meera_car = Vehicle.objects.get(registration_number="KL05CD5678")
+        self.assertEqual(meera_car.wash_stamps, 0)
+
+        # Vehicle-locked rule: second car under same phone does NOT inherit stamps
+        res2 = self.client.post(
+            "/api/jobs/",
+            {
+                "registration_number": "KL05ZZ9999",
+                "owner_name": "Meera Joseph",
+                "whatsapp_number": "9895003344",
+                "vehicle_class": "HATCHBACK",
+                "service_ids": [self.wash_svc.id],
+            },
+            format="json",
+        )
+        self.assertEqual(res2.status_code, 201)
+        self.assertFalse(res2.json()["is_free_loyalty_wash"])
+        self.assertEqual(Decimal(res2.json()["total_amount"]), Decimal("450.00"))
+
+        # Split-tender settlement awards 1 stamp to KL05ZZ9999 and logs Invoice + Stamp Pass
+        settle = self.client.post(
+            f"/api/jobs/{res2.json()['id']}/settle-payment/",
+            {"cash_paid": "200.00", "upi_paid": "250.00", "card_paid": "0.00"},
+            format="json",
+        )
+        self.assertEqual(settle.status_code, 200)
+        self.assertEqual(settle.json()["payment_status"], "PAID")
+        self.assertTrue(settle.json()["loyalty_stamp_awarded"])
+
+        second_car = Vehicle.objects.get(registration_number="KL05ZZ9999")
+        self.assertEqual(second_car.wash_stamps, 1)
+        self.assertTrue(
+            WhatsAppMessageLog.objects.filter(
+                job_card_id=res2.json()["id"],
+                message_type=WhatsAppMessageLog.MessageType.INVOICE,
+            ).exists()
+        )
+        self.assertTrue(
+            WhatsAppMessageLog.objects.filter(
+                job_card_id=res2.json()["id"],
+                message_type=WhatsAppMessageLog.MessageType.STAMP_PASS,
+            ).exists()
+        )
+
+    def test_qc_gate_detailing_dag_and_warranty_issuance(self):
+        res = self.client.post(
+            "/api/jobs/",
+            {
+                "registration_number": "KL07AB1234",
+                "owner_name": "Anand Raj",
+                "whatsapp_number": "9895001122",
+                "vehicle_class": "COMPACT_SUV",
+                "service_ids": [self.ceramic_svc.id],
+                "assigned_employee_id": self.inspector.id,
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201)
+        job_id = res.json()["id"]
+        self.assertEqual(res.json()["current_detailing_stage"], "WASH_DECON")
+
+        # Cannot jump detailing DAG stage illegally
+        bad_dag = self.client.post(
+            f"/api/jobs/{job_id}/detailing-stage/",
+            {"target_stage": "COATING_APPLICATION"},
+            format="json",
+        )
+        self.assertEqual(bad_dag.status_code, 400)
+
+        # Valid DAG step
+        ok_dag = self.client.post(
+            f"/api/jobs/{job_id}/detailing-stage/",
+            {"target_stage": "CLAY_PREP"},
+            format="json",
+        )
+        self.assertEqual(ok_dag.status_code, 200)
+        self.assertEqual(ok_dag.json()["current_detailing_stage"], "CLAY_PREP")
+
+        # Move to IN_BAY -> FINAL_QC
+        self.client.post(f"/api/jobs/{job_id}/transition/", {"target_status": "IN_BAY"}, format="json")
+        self.client.post(f"/api/jobs/{job_id}/transition/", {"target_status": "FINAL_QC"}, format="json")
+
+        # QC gate blocks READY without qc_passed=True
+        blocked_ready = self.client.post(
+            f"/api/jobs/{job_id}/transition/",
+            {"target_status": "READY"},
+            format="json",
+        )
+        self.assertEqual(blocked_ready.status_code, 400)
+
+        # Passing QC unlocks READY and logs WhatsApp Ready alert
+        ready = self.client.post(
+            f"/api/jobs/{job_id}/transition/",
+            {"target_status": "READY", "qc_passed": True, "qc_inspector_id": self.inspector.id},
+            format="json",
+        )
+        self.assertEqual(ready.status_code, 200)
+        self.assertTrue(
+            WhatsAppMessageLog.objects.filter(
+                job_card_id=job_id,
+                message_type=WhatsAppMessageLog.MessageType.READY_ALERT,
+            ).exists()
+        )
+
+        # Deliver job -> generates Ceramic WarrantyRecord
+        delivered = self.client.post(
+            f"/api/jobs/{job_id}/transition/",
+            {"target_status": "DELIVERED"},
+            format="json",
+        )
+        self.assertEqual(delivered.status_code, 200)
+        self.assertEqual(WarrantyRecord.objects.filter(job_card_id=job_id).count(), 1)
+
+    def test_damage_incident_initializes_remaining_balance(self):
+        emp = Employee.objects.first()
+        incident = DamageIncident.objects.create(
+            employee=emp,
+            description="Scratch on door",
+            damage_cost=Decimal("5000.00"),
+            incident_date="2026-11-29",
+        )
+        self.assertEqual(incident.remaining_balance, Decimal("5000.00"))
+
+
+class PhaseThreePayrollAndInventoryTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        plate_trie.clear()
+        call_command("seed_hub")
+        self.employee = Employee.objects.create(
+            name="Kiran Das",
+            phone="9847099999",
+            role=Employee.Role.DETAILER,
+            base_monthly_salary=Decimal("15000.00"),
+            paid_leave_quota=2,
+        )
+
+    def test_20_percent_damage_cap_and_multi_month_rollover(self):
+        # Unapproved damage must NOT be deducted
+        unapproved = DamageIncident.objects.create(
+            employee=self.employee,
+            description="Unapproved hose tear",
+            damage_cost=Decimal("4000.00"),
+            incident_date="2026-11-05",
+            approved_by_owner=False,
+        )
+        # Approved 8,000 damage on 15,000 base salary -> max 20% cap = 3,000/month
+        approved = DamageIncident.objects.create(
+            employee=self.employee,
+            description="Buffer burn on clear coat",
+            damage_cost=Decimal("8000.00"),
+            incident_date="2026-11-10",
+            approved_by_owner=False,
+        )
+        app_res = self.client.post(f"/api/damages/{approved.id}/approve/")
+        self.assertEqual(app_res.status_code, 200)
+        self.assertTrue(app_res.json()["approved_by_owner"])
+
+        # Month 1 (Nov 2026): deducts 3,000 -> net 12,000, leaves 5,000
+        gen1 = self.client.post(
+            "/api/payroll/generate/",
+            {"year": 2026, "month": 11, "working_days_in_month": 26},
+            format="json",
+        )
+        self.assertEqual(gen1.status_code, 200)
+        rec1 = next(r for r in gen1.json() if r["employee"] == self.employee.id)
+        self.assertEqual(Decimal(rec1["damage_deduction"]), Decimal("3000.00"))
+        self.assertEqual(Decimal(rec1["net_payout"]), Decimal("12000.00"))
+
+        # Mark Nov paid -> remaining_balance drops from 8,000 to 5,000 and logs PAYSLIP
+        pay1 = self.client.post(f"/api/payroll/{rec1['id']}/mark-paid/")
+        self.assertEqual(pay1.status_code, 200)
+        self.assertTrue(pay1.json()["is_paid"])
+        approved.refresh_from_db()
+        unapproved.refresh_from_db()
+        self.assertEqual(approved.remaining_balance, Decimal("5000.00"))
+        self.assertEqual(unapproved.remaining_balance, Decimal("4000.00"))
+        self.assertTrue(
+            WhatsAppMessageLog.objects.filter(
+                recipient_phone=self.employee.phone,
+                message_type=WhatsAppMessageLog.MessageType.PAYSLIP,
+            ).exists()
+        )
+
+        # Month 2 (Dec 2026): deducts 3,000 -> leaves 2,000
+        gen2 = self.client.post(
+            "/api/payroll/generate/",
+            {"year": 2026, "month": 12, "working_days_in_month": 26},
+            format="json",
+        )
+        rec2 = next(r for r in gen2.json() if r["employee"] == self.employee.id)
+        self.assertEqual(Decimal(rec2["damage_deduction"]), Decimal("3000.00"))
+        self.client.post(f"/api/payroll/{rec2['id']}/mark-paid/")
+        approved.refresh_from_db()
+        self.assertEqual(approved.remaining_balance, Decimal("2000.00"))
+
+        # Month 3 (Jan 2027): deducts remaining 2,000 -> clears balance to 0.00
+        gen3 = self.client.post(
+            "/api/payroll/generate/",
+            {"year": 2027, "month": 1, "working_days_in_month": 26},
+            format="json",
+        )
+        rec3 = next(r for r in gen3.json() if r["employee"] == self.employee.id)
+        self.assertEqual(Decimal(rec3["damage_deduction"]), Decimal("2000.00"))
+        self.assertEqual(Decimal(rec3["net_payout"]), Decimal("13000.00"))
+        self.client.post(f"/api/payroll/{rec3['id']}/mark-paid/")
+        approved.refresh_from_db()
+        self.assertEqual(approved.remaining_balance, Decimal("0.00"))
+
+    def test_attendance_leaves_advance_and_merit_commission(self):
+        # 3 paid leaves when quota is 2 -> 1 converts to unpaid LOP (15000/25 * 24 = 14400)
+        for day in ["2026-11-02", "2026-11-03", "2026-11-04"]:
+            r = self.client.post(
+                "/api/attendance/",
+                {"employee": self.employee.id, "date": day, "status": "PAID_LEAVE"},
+                format="json",
+            )
+            self.assertIn(r.status_code, (200, 201))
+
+        # Mid-month salary advance of 2,000
+        adv = self.client.post(
+            "/api/advances/",
+            {
+                "employee": self.employee.id,
+                "amount": "2000.00",
+                "reason": "Medical advance",
+                "issued_date": "2026-11-12",
+            },
+            format="json",
+        )
+        self.assertEqual(adv.status_code, 201)
+
+        gen = self.client.post(
+            "/api/payroll/generate/",
+            {"year": 2026, "month": 11, "working_days_in_month": 25},
+            format="json",
+        )
+        rec = next(r for r in gen.json() if r["employee"] == self.employee.id)
+        self.assertEqual(rec["paid_leaves_taken"], 3)
+        self.assertEqual(rec["unpaid_leaves_taken"], 1)
+        self.assertEqual(Decimal(rec["base_earned"]), Decimal("14400.00"))
+        self.assertEqual(Decimal(rec["advance_deduction"]), Decimal("2000.00"))
+        self.assertEqual(Decimal(rec["net_payout"]), Decimal("12400.00"))
+
+        self.client.post(f"/api/payroll/{rec['id']}/mark-paid/")
+        self.assertTrue(SalaryAdvance.objects.get(id=adv.json()["id"]).is_recovered)
+
+    def test_consumables_usage_restock_and_low_stock(self):
+        ceramic_vial = ConsumableItem.objects.get(sku="COAT-CER-9H")
+        wash_svc = ServiceItem.objects.get(code="full-body-washing")
+        job_res = self.client.post(
+            "/api/jobs/",
+            {
+                "registration_number": "KL07AB1234",
+                "owner_name": "Anand Raj",
+                "whatsapp_number": "9895001122",
+                "vehicle_class": "COMPACT_SUV",
+                "service_ids": [wash_svc.id],
+            },
+            format="json",
+        )
+        job_id = job_res.json()["id"]
+
+        # Use 9 bottles (12 -> 3 left, below threshold of 4 -> low stock!)
+        use_res = self.client.post(
+            "/api/consumables/log-usage/",
+            {
+                "consumable_id": ceramic_vial.id,
+                "job_card_id": job_id,
+                "quantity_used": "9.00",
+            },
+            format="json",
+        )
+        self.assertEqual(use_res.status_code, 201)
+
+        low = self.client.get("/api/consumables/?low_stock=true").json()
+        self.assertTrue(any(c["sku"] == "COAT-CER-9H" for c in low))
+
+        # Requesting more than available (3 left) fails cleanly with 400
+        bad_use = self.client.post(
+            "/api/consumables/log-usage/",
+            {
+                "consumable_id": ceramic_vial.id,
+                "job_card_id": job_id,
+                "quantity_used": "5.00",
+            },
+            format="json",
+        )
+        self.assertEqual(bad_use.status_code, 400)
+
+        # Restock +10 -> 13 left
+        restock = self.client.post(
+            f"/api/consumables/{ceramic_vial.id}/restock/",
+            {"quantity_added": "10.00"},
+            format="json",
+        )
+        self.assertEqual(restock.status_code, 200)
+        self.assertEqual(Decimal(restock.json()["current_stock"]), Decimal("13.00"))
+        self.assertFalse(restock.json()["is_low_stock"])
+
+
+class PhaseFourBroadcastAndAnalyticsTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        plate_trie.clear()
+        call_command("seed_hub")
+        # Add a third vehicle for cohort & rate-limiter tests
+        self.v3 = Vehicle.objects.create(
+            registration_number="KL01EF4321",
+            owner_name="Deepak Varma",
+            whatsapp_number="9895005566",
+            vehicle_class=Vehicle.VehicleClass.SEDAN,
+            wash_stamps=2,
+            last_visit_at=datetime(2026, 9, 1, 10, 0, tzinfo=dt_timezone.utc),
+        )
+
+    def test_campaign_audience_preview_opt_out_and_dispatch(self):
+        # Opt out Meera's number via STOP webhook
+        opt = self.client.post(
+            "/api/whatsapp/opt-out/",
+            {"whatsapp_number": "9895003344", "keyword": "STOP"},
+            format="json",
+        )
+        self.assertEqual(opt.status_code, 200)
+        self.assertTrue(opt.json()["opted_out"])
+
+        preview = self.client.get("/api/campaigns/preview-audience/?audience=ALL").json()
+        self.assertEqual(preview["total_matched"], 3)
+        self.assertEqual(preview["opted_out_excluded"], 1)
+        self.assertEqual(preview["eligible_recipients"], 2)
+
+        camp = self.client.post(
+            "/api/campaigns/",
+            {
+                "title": "Monsoon Underbody Deal",
+                "message_text": "Hi {owner_name}, get 20% off underbody coat for {plate} at T&J AutoHub!",
+                "target_audience": "ALL",
+            },
+            format="json",
+        )
+        self.assertEqual(camp.status_code, 201)
+        camp_id = camp.json()["id"]
+
+        disp = self.client.post(f"/api/campaigns/{camp_id}/dispatch/").json()
+        self.assertEqual(disp["status"], "COMPLETED")
+        self.assertEqual(disp["sent_count"], 2)
+        self.assertEqual(disp["skipped_opt_out_count"], 1)
+
+    def test_fifo_queue_and_sliding_window_rate_limiting(self):
+        camp = OfferCampaign.objects.create(
+            title="Rate Limited Blast",
+            message_text="Special offer for {plate}",
+            target_audience=OfferCampaign.Audience.ALL,
+        )
+        # Strict window: max 1 message per minute -> 1 sent, 2 queued
+        strict_limiter = SlidingWindowRateLimiter(max_requests=1, window_seconds=60.0)
+        updated = dispatch_offer_campaign(campaign_id=camp.id, rate_limiter=strict_limiter)
+        self.assertEqual(updated.status, OfferCampaign.Status.QUEUED)
+        self.assertEqual(updated.sent_count, 1)
+        self.assertEqual(
+            WhatsAppMessageLog.objects.filter(
+                campaign=camp, status=WhatsAppMessageLog.DeliveryStatus.QUEUED
+            ).count(),
+            2,
+        )
+
+        # Next batch with fresh window delivers the remaining 2 queued messages
+        fresh_limiter = SlidingWindowRateLimiter(max_requests=10, window_seconds=60.0)
+        finished = process_queued_campaign_messages(
+            campaign_id=camp.id, rate_limiter=fresh_limiter
+        )
+        self.assertEqual(finished.status, OfferCampaign.Status.COMPLETED)
+        self.assertEqual(finished.sent_count, 3)
+
+    def test_executive_analytics_payload(self):
+        wash_svc = ServiceItem.objects.get(code="full-body-washing")
+        ceramic_svc = ServiceItem.objects.get(code="ceramic-coating")
+        emp = Employee.objects.first()
+
+        # Paid wash job
+        j1 = self.client.post(
+            "/api/jobs/",
+            {
+                "registration_number": "KL01EF4321",
+                "owner_name": "Deepak Varma",
+                "whatsapp_number": "9895005566",
+                "vehicle_class": "SEDAN",
+                "service_ids": [wash_svc.id],
+                "assigned_employee_id": emp.id,
+            },
+            format="json",
+        ).json()
+        self.client.post(
+            f"/api/jobs/{j1['id']}/settle-payment/",
+            {"upi_paid": "550.00"},
+            format="json",
+        )
+
+        # Paid ceramic job
+        j2 = self.client.post(
+            "/api/jobs/",
+            {
+                "registration_number": "KL07AB1234",
+                "owner_name": "Anand Raj",
+                "whatsapp_number": "9895001122",
+                "vehicle_class": "COMPACT_SUV",
+                "service_ids": [ceramic_svc.id],
+                "assigned_employee_id": emp.id,
+            },
+            format="json",
+        ).json()
+        self.client.post(
+            f"/api/jobs/{j2['id']}/settle-payment/",
+            {"card_paid": "19000.00"},
+            format="json",
+        )
+
+        analytics = self.client.get("/api/analytics/executive/").json()
+        self.assertEqual(Decimal(analytics["revenue"]["express_wash_revenue"]), Decimal("550.00"))
+        self.assertEqual(Decimal(analytics["revenue"]["staged_detailing_revenue"]), Decimal("19000.00"))
+        self.assertEqual(Decimal(analytics["revenue"]["upi_total"]), Decimal("550.00"))
+        self.assertEqual(Decimal(analytics["revenue"]["card_total"]), Decimal("19000.00"))
+        self.assertEqual(analytics["loyalty"]["vehicles_at_4_stamps"], 1)
+        self.assertEqual(analytics["loyalty"]["vehicles_ready_for_free_wash"], 1)
+
+
+class PhaseFiveOperationsAndCashbookTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        plate_trie.clear()
+        call_command("seed_hub")
+        self.ceramic_svc = ServiceItem.objects.get(code="ceramic-coating")
+        self.wash_svc = ServiceItem.objects.get(code="full-body-washing")
+
+    def test_estimate_creation_and_conversion_to_job_card(self):
+        est_res = self.client.post(
+            "/api/estimates/",
+            {
+                "owner_name": "Nithin Paul",
+                "whatsapp_number": "9895007788",
+                "vehicle_class": "SEDAN",
+                "make_model": "Honda City",
+                "service_ids": [self.ceramic_svc.id],
+                "discount_amount": "1500.00",
+                "notes": "Quoted 3-year ceramic",
+            },
+            format="json",
+        )
+        self.assertEqual(est_res.status_code, 201)
+        est_data = est_res.json()
+        self.assertEqual(Decimal(est_data["subtotal"]), Decimal("16500.00"))
+        self.assertEqual(Decimal(est_data["total_amount"]), Decimal("15000.00"))
+
+        conv_res = self.client.post(
+            f"/api/estimates/{est_data['id']}/convert/",
+            {"registration_number": "KL07XY1111", "advance_paid": "5000.00"},
+            format="json",
+        )
+        self.assertEqual(conv_res.status_code, 201)
+        self.assertEqual(Decimal(conv_res.json()["total_amount"]), Decimal("15000.00"))
+        self.assertEqual(conv_res.json()["payment_status"], "PARTIAL")
+
+        # Converting a second time is blocked
+        again = self.client.post(
+            f"/api/estimates/{est_data['id']}/convert/",
+            {"registration_number": "KL07XY1111"},
+            format="json",
+        )
+        self.assertEqual(again.status_code, 400)
+
+    def test_cashbook_combines_job_collections_and_shop_expenses(self):
+        job_res = self.client.post(
+            "/api/jobs/",
+            {
+                "registration_number": "KL07AB1234",
+                "owner_name": "Anand Raj",
+                "whatsapp_number": "9895001122",
+                "vehicle_class": "COMPACT_SUV",
+                "service_ids": [self.wash_svc.id],
+            },
+            format="json",
+        )
+        self.client.post(
+            f"/api/jobs/{job_res.json()['id']}/settle-payment/",
+            {"cash_paid": "250.00", "upi_paid": "400.00"},
+            format="json",
+        )
+
+        # Record a Rs.100 cash expense & Rs.500 manual UPI income
+        self.client.post(
+            "/api/cashbook/",
+            {
+                "tx_type": "EXPENSE",
+                "account_type": "GENERAL",
+                "payment_method": "CASH",
+                "category": "UTILITIES",
+                "amount": "100.00",
+                "description": "Tea & supplies",
+                "tx_date": "2026-11-30",
+            },
+            format="json",
+        )
+        self.client.post(
+            "/api/cashbook/",
+            {
+                "tx_type": "INCOME",
+                "account_type": "OWNER",
+                "payment_method": "UPI",
+                "category": "OTHER",
+                "amount": "500.00",
+                "description": "Accessories sale",
+                "tx_date": "2026-11-30",
+            },
+            format="json",
+        )
+
+        summary = self.client.get("/api/cashbook/summary/").json()
+        self.assertEqual(Decimal(summary["cash_balance"]), Decimal("150.00"))
+        self.assertEqual(Decimal(summary["upi_balance"]), Decimal("900.00"))
+        self.assertEqual(Decimal(summary["total_expense"]), Decimal("100.00"))
+        self.assertEqual(Decimal(summary["available_balance"]), Decimal("1050.00"))
+
+    def test_enquiries_pickups_and_home_dashboard(self):
+        enq = self.client.post(
+            "/api/enquiries/",
+            {
+                "customer_name": "Vishnu",
+                "phone": "9895008899",
+                "vehicle_plate": "KL07AA2222",
+                "interested_service": "PPF Coating",
+            },
+            format="json",
+        )
+        self.assertEqual(enq.status_code, 201)
+
+        pick = self.client.post(
+            "/api/pickups/",
+            {
+                "request_type": "PICKUP",
+                "customer_name": "Anand Raj",
+                "phone": "9895001122",
+                "registration_number": "KL07AB1234",
+                "address": "Kappela Junction",
+                "scheduled_at": "2026-11-30T14:00:00+05:30",
+            },
+            format="json",
+        )
+        self.assertEqual(pick.status_code, 201)
+
+        home = self.client.get("/api/dashboard/home/").json()
+        self.assertEqual(home["open_enquiries"], 1)
+        self.assertEqual(home["pending_pickups"], 1)
+
+        comp = self.client.post(f"/api/pickups/{pick.json()['id']}/complete/")
+        self.assertEqual(comp.status_code, 200)
+        self.assertEqual(comp.json()["status"], "COMPLETED")
+
+    def test_single_url_spa_serves_frontend_and_logo(self):
+        root_res = self.client.get("/")
+        self.assertEqual(root_res.status_code, 200)
+        logo_res = self.client.get("/logo.png")
+        self.assertEqual(logo_res.status_code, 200)
+        self.assertEqual(self.client.get("/api/health/").status_code, 200)

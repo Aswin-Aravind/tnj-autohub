@@ -1,0 +1,17 @@
+# Python / Django
+__pycache__/
+*.py[cod]
+backend/venv/
+backend/.env
+backend/db.sqlite3
+backend/media/
+
+# Node / React (dist/ kept tracked so single-server hosts like PythonAnywhere work out of the box)
+frontend/node_modules/
+frontend/.env
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

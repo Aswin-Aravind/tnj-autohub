@@ -1,0 +1,48 @@
+from django.contrib import admin
+from .models import (
+    AttendanceRecord,
+    Bay,
+    CashbookTransaction,
+    ConsumableItem,
+    ConsumableUsage,
+    DamageIncident,
+    Employee,
+    Enquiry,
+    Estimate,
+    IntakePhoto,
+    JobCard,
+    JobCardService,
+    OfferCampaign,
+    PayrollRecord,
+    PickupDropRequest,
+    SalaryAdvance,
+    ServiceItem,
+    ServicePrice,
+    ShopSettings,
+    Vehicle,
+    WarrantyRecord,
+    WhatsAppMessageLog,
+)
+
+admin.site.register(ShopSettings)
+admin.site.register(Vehicle)
+admin.site.register(ServiceItem)
+admin.site.register(ServicePrice)
+admin.site.register(Bay)
+admin.site.register(Employee)
+admin.site.register(JobCard)
+admin.site.register(JobCardService)
+admin.site.register(IntakePhoto)
+admin.site.register(WarrantyRecord)
+admin.site.register(AttendanceRecord)
+admin.site.register(SalaryAdvance)
+admin.site.register(DamageIncident)
+admin.site.register(PayrollRecord)
+admin.site.register(ConsumableItem)
+admin.site.register(ConsumableUsage)
+admin.site.register(OfferCampaign)
+admin.site.register(WhatsAppMessageLog)
+admin.site.register(Enquiry)
+admin.site.register(CashbookTransaction)
+admin.site.register(Estimate)
+admin.site.register(PickupDropRequest)
