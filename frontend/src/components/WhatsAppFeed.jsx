@@ -9,6 +9,7 @@ import {
   Users,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import LoadingSpinner from './LoadingSpinner'
 
 const AUDIENCES = [
   { value: 'ALL', label: 'All Active Customers' },
@@ -133,7 +134,7 @@ export default function WhatsAppFeed() {
               WhatsApp Bulk Offer Broadcast Queue
             </h2>
             <span className="rounded-full bg-zinc-950 px-2.5 py-0.5 text-xs font-semibold text-yellow-400">
-              FIFO + Sliding Window Paced
+              Smart Paced Delivery
             </span>
           </div>
 
@@ -296,7 +297,9 @@ export default function WhatsAppFeed() {
         </div>
 
         <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white shadow-xs">
-          {logs.length === 0 ? (
+          {loading && logs.length === 0 ? (
+            <LoadingSpinner label="Loading WhatsApp messages..." />
+          ) : logs.length === 0 ? (
             <p className="p-6 text-center text-sm text-slate-500">
               No WhatsApp messages logged yet.
             </p>

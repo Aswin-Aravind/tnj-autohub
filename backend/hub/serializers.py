@@ -103,12 +103,17 @@ class BayRecommendRequestSerializer(serializers.Serializer):
 
 
 class EmployeeSerializer(serializers.ModelSerializer):
+    login_username = serializers.CharField(
+        source="user.username", read_only=True, default=None
+    )
+
     class Meta:
         model = Employee
         fields = [
             "id",
             "name",
             "phone",
+            "login_username",
             "role",
             "skills",
             "base_monthly_salary",
@@ -118,6 +123,19 @@ class EmployeeSerializer(serializers.ModelSerializer):
             "is_active",
             "joined_on",
         ]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        if request:
+            from .permissions import get_user_role
+
+            if get_user_role(request.user) != "OWNER":
+                data.pop("base_monthly_salary", None)
+                data.pop("default_commission_percent", None)
+                data.pop("paid_leave_quota", None)
+                data.pop("upi_id", None)
+        return data
 
 
 class WarrantyRecordSerializer(serializers.ModelSerializer):

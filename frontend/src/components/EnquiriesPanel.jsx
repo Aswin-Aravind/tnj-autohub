@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react'
 import { ArrowRight, MessageSquarePlus } from 'lucide-react'
 import apiClient from '../api/client'
+import LoadingSpinner from './LoadingSpinner'
 
 const STATUS_FILTERS = ['ALL', 'NEW', 'CONTACTED', 'CONVERTED', 'LOST']
 
 export default function EnquiriesPanel({ onConvertLead }) {
   const [enquiries, setEnquiries] = useState([])
   const [filter, setFilter] = useState('ALL')
+  const [loading, setLoading] = useState(true)
 
   const [customerName, setCustomerName] = useState('')
   const [phone, setPhone] = useState('')
@@ -17,12 +19,15 @@ export default function EnquiriesPanel({ onConvertLead }) {
   const [feedback, setFeedback] = useState(null)
 
   const loadEnquiries = async () => {
+    setLoading(true)
     try {
       const url = filter === 'ALL' ? '/enquiries/' : `/enquiries/?status=${filter}`
       const res = await apiClient.get(url)
       setEnquiries(res.data?.results || res.data || [])
     } catch {
       setFeedback({ type: 'error', text: 'Could not load enquiries.' })
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -140,7 +145,9 @@ export default function EnquiriesPanel({ onConvertLead }) {
         </div>
 
         <div className="space-y-3">
-          {enquiries.length === 0 ? (
+          {loading ? (
+            <LoadingSpinner label="Loading enquiries..." />
+          ) : enquiries.length === 0 ? (
             <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-400">
               No enquiries in this stage.
             </div>

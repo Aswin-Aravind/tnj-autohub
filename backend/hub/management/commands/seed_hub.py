@@ -1,4 +1,5 @@
 from decimal import Decimal
+from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand
 from django.db import transaction
 
@@ -251,6 +252,29 @@ class Command(BaseCommand):
                     "total_visits": stamps,
                 },
             )
+
+        # Seed default Owner & Staff logins if not already created
+        User = get_user_model()
+        if not User.objects.filter(username="owner").exists():
+            User.objects.create_superuser(
+                username="owner",
+                email="owner@tnjautohub.local",
+                password="owner123",
+                first_name="T&J Owner",
+            )
+
+        arjun = Employee.objects.filter(phone="9847000001").first()
+        staff_user = User.objects.filter(username="staff").first()
+        if staff_user is None:
+            staff_user = User.objects.create_user(
+                username="staff",
+                password="staff123",
+                first_name="Arjun Nair",
+                is_staff=False,
+            )
+        if arjun and arjun.user is None:
+            arjun.user = staff_user
+            arjun.save(update_fields=["user"])
 
         self.stdout.write(self.style.SUCCESS("Seeded T&J AutoHub catalog, bays, staff, consumables, and sample vehicles."))
 

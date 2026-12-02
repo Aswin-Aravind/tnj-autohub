@@ -11,6 +11,7 @@ import {
   Users,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import LoadingSpinner from './LoadingSpinner'
 
 export default function AnalyticsPanel() {
   const [data, setData] = useState(null)
@@ -39,8 +40,8 @@ export default function AnalyticsPanel() {
 
   if (loading && !data) {
     return (
-      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
-        Loading executive analytics...
+      <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+        <LoadingSpinner label="Loading executive analytics..." />
       </div>
     )
   }

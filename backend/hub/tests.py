@@ -91,6 +91,12 @@ class PhaseTwoAPIFlowTests(TestCase):
         self.client = APIClient()
         plate_trie.clear()
         call_command("seed_hub")
+        login = self.client.post(
+            "/api/auth/login/",
+            {"username": "owner", "password": "owner123"},
+            format="json",
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {login.json()['access']}")
         self.wash_svc = ServiceItem.objects.get(code="full-body-washing")
         self.addon_svc = ServiceItem.objects.get(code="engine-bay-degreasing")
         self.ceramic_svc = ServiceItem.objects.get(code="ceramic-coating")
@@ -267,6 +273,12 @@ class PhaseThreePayrollAndInventoryTests(TestCase):
         self.client = APIClient()
         plate_trie.clear()
         call_command("seed_hub")
+        login = self.client.post(
+            "/api/auth/login/",
+            {"username": "owner", "password": "owner123"},
+            format="json",
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {login.json()['access']}")
         self.employee = Employee.objects.create(
             name="Kiran Das",
             phone="9847099999",
@@ -444,6 +456,12 @@ class PhaseFourBroadcastAndAnalyticsTests(TestCase):
         self.client = APIClient()
         plate_trie.clear()
         call_command("seed_hub")
+        login = self.client.post(
+            "/api/auth/login/",
+            {"username": "owner", "password": "owner123"},
+            format="json",
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {login.json()['access']}")
         # Add a third vehicle for cohort & rate-limiter tests
         self.v3 = Vehicle.objects.create(
             registration_number="KL01EF4321",
@@ -569,6 +587,12 @@ class PhaseFiveOperationsAndCashbookTests(TestCase):
         self.client = APIClient()
         plate_trie.clear()
         call_command("seed_hub")
+        login = self.client.post(
+            "/api/auth/login/",
+            {"username": "owner", "password": "owner123"},
+            format="json",
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {login.json()['access']}")
         self.ceramic_svc = ServiceItem.objects.get(code="ceramic-coating")
         self.wash_svc = ServiceItem.objects.get(code="full-body-washing")
 
@@ -701,3 +725,96 @@ class PhaseFiveOperationsAndCashbookTests(TestCase):
         logo_res = self.client.get("/logo.png")
         self.assertEqual(logo_res.status_code, 200)
         self.assertEqual(self.client.get("/api/health/").status_code, 200)
+
+
+class AuthAndRoleAuthorizationTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        plate_trie.clear()
+        call_command("seed_hub")
+
+    def test_unauthenticated_requests_rejected_while_health_public(self):
+        self.assertEqual(self.client.get("/api/health/").status_code, 200)
+        self.assertEqual(self.client.get("/api/jobs/").status_code, 401)
+        self.assertEqual(self.client.get("/api/payroll/").status_code, 401)
+
+    def test_unique_jwt_tokens_per_login_and_phone_login(self):
+        l1 = self.client.post(
+            "/api/auth/login/",
+            {"username": "staff", "password": "staff123"},
+            format="json",
+        )
+        l2 = self.client.post(
+            "/api/auth/login/",
+            {"username": "9847000001", "password": "staff123"},
+            format="json",
+        )
+        self.assertEqual(l1.status_code, 200)
+        self.assertEqual(l2.status_code, 200)
+        self.assertNotEqual(l1.json()["token_id"], l2.json()["token_id"])
+        self.assertNotEqual(l1.json()["access"], l2.json()["access"])
+        self.assertEqual(l2.json()["user"]["role"], "STAFF")
+
+    def test_staff_allowed_shop_floor_but_blocked_from_owner_modules(self):
+        login = self.client.post(
+            "/api/auth/login/",
+            {"username": "staff", "password": "staff123"},
+            format="json",
+        ).json()
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {login['access']}")
+
+        # Staff CAN use shop-floor endpoints
+        self.assertEqual(self.client.get("/api/dashboard/home/").status_code, 200)
+        self.assertEqual(self.client.get("/api/services/").status_code, 200)
+        self.assertEqual(self.client.get("/api/bays/").status_code, 200)
+        self.assertEqual(self.client.get("/api/jobs/").status_code, 200)
+
+        # Staff CANNOT see employee salaries on /api/employees/
+        emps = self.client.get("/api/employees/").json()
+        self.assertTrue(len(emps) > 0)
+        self.assertNotIn("base_monthly_salary", emps[0])
+
+        # Staff CANNOT access Owner modules
+        for owner_url in [
+            "/api/payroll/",
+            "/api/damages/",
+            "/api/cashbook/summary/",
+            "/api/consumables/",
+            "/api/campaigns/",
+            "/api/analytics/executive/",
+            "/api/estimates/",
+            "/api/enquiries/",
+            "/api/pickups/",
+            "/api/warranties/",
+        ]:
+            self.assertEqual(
+                self.client.get(owner_url).status_code,
+                403,
+                f"Expected 403 for staff on {owner_url}",
+            )
+
+    def test_owner_can_create_employee_login_and_access_all_modules(self):
+        owner_login = self.client.post(
+            "/api/auth/login/",
+            {"username": "owner", "password": "owner123"},
+            format="json",
+        ).json()
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {owner_login['access']}")
+
+        self.assertEqual(self.client.get("/api/analytics/executive/").status_code, 200)
+        bibin = Employee.objects.get(phone="9847000002")
+        create_res = self.client.post(
+            "/api/auth/create-account/",
+            {"employee_id": bibin.id, "username": "bibin", "password": "pin9988"},
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, 201)
+
+        anon = APIClient()
+        bibin_login = anon.post(
+            "/api/auth/login/",
+            {"username": "bibin", "password": "pin9988"},
+            format="json",
+        )
+        self.assertEqual(bibin_login.status_code, 200)
+        self.assertEqual(bibin_login.json()["user"]["role"], "STAFF")

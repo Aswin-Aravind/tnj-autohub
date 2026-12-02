@@ -9,14 +9,16 @@ import {
   X,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import LoadingSpinner from './LoadingSpinner'
 
-export default function PaymentsAndCashbookPanel() {
+export default function PaymentsAndCashbookPanel({ isOwner = true }) {
   const [subTab, setSubTab] = useState('payments')
   const [payFilter, setPayFilter] = useState('ALL')
   const [jobs, setJobs] = useState([])
   const [summary, setSummary] = useState(null)
   const [transactions, setTransactions] = useState([])
   const [invoiceJob, setInvoiceJob] = useState(null)
+  const [loading, setLoading] = useState(true)
 
   // Cashbook form
   const [txType, setTxType] = useState('EXPENSE')
@@ -29,25 +31,33 @@ export default function PaymentsAndCashbookPanel() {
   const [feedback, setFeedback] = useState(null)
 
   const loadAll = async () => {
+    setLoading(true)
     try {
-      const [jobRes, sumRes, txRes] = await Promise.all([
-        apiClient.get(
-          payFilter === 'ALL' ? '/jobs/' : `/jobs/?payment_status=${payFilter}`
-        ),
-        apiClient.get('/cashbook/summary/'),
-        apiClient.get('/cashbook/'),
-      ])
-      setJobs(jobRes.data?.results || jobRes.data || [])
-      setSummary(sumRes.data)
-      setTransactions(txRes.data?.results || txRes.data || [])
+      const jobsUrl =
+        payFilter === 'ALL' ? '/jobs/' : `/jobs/?payment_status=${payFilter}`
+      if (isOwner) {
+        const [jobRes, sumRes, txRes] = await Promise.all([
+          apiClient.get(jobsUrl),
+          apiClient.get('/cashbook/summary/'),
+          apiClient.get('/cashbook/'),
+        ])
+        setJobs(jobRes.data?.results || jobRes.data || [])
+        setSummary(sumRes.data)
+        setTransactions(txRes.data?.results || txRes.data || [])
+      } else {
+        const jobRes = await apiClient.get(jobsUrl)
+        setJobs(jobRes.data?.results || jobRes.data || [])
+      }
     } catch {
-      setFeedback({ type: 'error', text: 'Could not load payments or cashbook.' })
+      setFeedback({ type: 'error', text: 'Could not load payments.' })
+    } finally {
+      setLoading(false)
     }
   }
 
   useEffect(() => {
     loadAll()
-  }, [payFilter])
+  }, [payFilter, isOwner])
 
   const handleAddTx = async (e) => {
     e.preventDefault()
@@ -83,19 +93,25 @@ export default function PaymentsAndCashbookPanel() {
           <Receipt className="h-4 w-4" />
           Payments &amp; Bills ({jobs.length})
         </button>
-        <button
-          type="button"
-          onClick={() => setSubTab('cashbook')}
-          className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-bold ${
-            subTab === 'cashbook'
-              ? 'bg-zinc-950 text-yellow-400'
-              : 'border border-zinc-300 bg-white text-zinc-700'
-          }`}
-        >
-          <Wallet className="h-4 w-4" />
-          Shop Cashbook (Income / Expense)
-        </button>
+        {isOwner && (
+          <button
+            type="button"
+            onClick={() => setSubTab('cashbook')}
+            className={`flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-bold ${
+              subTab === 'cashbook'
+                ? 'bg-zinc-950 text-yellow-400'
+                : 'border border-zinc-300 bg-white text-zinc-700'
+            }`}
+          >
+            <Wallet className="h-4 w-4" />
+            Shop Cashbook (Income / Expense)
+          </button>
+        )}
       </div>
+
+      {loading && jobs.length === 0 && (
+        <LoadingSpinner label="Loading bills and payments..." />
+      )}
 
       {feedback && (
         <div

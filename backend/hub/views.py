@@ -2,12 +2,14 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.shortcuts import get_object_or_404
 from drf_spectacular.utils import OpenApiParameter, OpenApiTypes, extend_schema
 from rest_framework import status, viewsets
-from rest_framework.decorators import action, api_view
+from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .analytics_services import get_executive_analytics
+from .permissions import IsOwnerOrReadOnly, IsOwnerRole
 from .broadcast_services import (
     dispatch_offer_campaign,
     handle_whatsapp_opt_out,
@@ -95,6 +97,7 @@ from .services import (
 
 @extend_schema(responses={200: OpenApiTypes.OBJECT})
 @api_view(["GET"])
+@permission_classes([AllowAny])
 def health_check(request):
     """Lightweight health check endpoint for T&J AutoHub API."""
     return Response({"status": "ok", "service": "tnj-autohub-api"})
@@ -102,6 +105,8 @@ def health_check(request):
 
 class ShopSettingsView(APIView):
     """Read or update shop-wide loyalty and damage deduction cap settings."""
+
+    permission_classes = [IsOwnerOrReadOnly]
 
     @extend_schema(responses=ShopSettingsSerializer)
     def get(self, request):
@@ -201,10 +206,16 @@ class BayViewSet(viewsets.ModelViewSet):
 
     queryset = Bay.objects.all()
     serializer_class = BaySerializer
+    permission_classes = [IsOwnerOrReadOnly]
     pagination_class = None
 
     @extend_schema(request=BayRecommendRequestSerializer, responses=BaySerializer)
-    @action(detail=False, methods=["post"], url_path="recommend")
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="recommend",
+        permission_classes=[IsAuthenticated],
+    )
     def recommend(self, request):
         serializer = BayRecommendRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -230,8 +241,9 @@ class BayViewSet(viewsets.ModelViewSet):
 class EmployeeViewSet(viewsets.ModelViewSet):
     """Shop staff and certified detailing specialists."""
 
-    queryset = Employee.objects.all()
+    queryset = Employee.objects.select_related("user").all()
     serializer_class = EmployeeSerializer
+    permission_classes = [IsOwnerOrReadOnly]
     pagination_class = None
 
 
@@ -342,6 +354,7 @@ class WhatsAppMessageLogViewSet(viewsets.ReadOnlyModelViewSet):
 
     queryset = WhatsAppMessageLog.objects.all()
     serializer_class = WhatsAppMessageLogSerializer
+    permission_classes = [IsOwnerRole]
 
 
 class AttendanceRecordViewSet(viewsets.ModelViewSet):
@@ -349,6 +362,7 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
 
     queryset = AttendanceRecord.objects.select_related("employee").all()
     serializer_class = AttendanceRecordSerializer
+    permission_classes = [IsOwnerRole]
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -381,6 +395,7 @@ class SalaryAdvanceViewSet(viewsets.ModelViewSet):
 
     queryset = SalaryAdvance.objects.select_related("employee").all()
     serializer_class = SalaryAdvanceSerializer
+    permission_classes = [IsOwnerRole]
 
 
 class DamageIncidentViewSet(viewsets.ModelViewSet):
@@ -388,6 +403,7 @@ class DamageIncidentViewSet(viewsets.ModelViewSet):
 
     queryset = DamageIncident.objects.select_related("employee", "job_card").all()
     serializer_class = DamageIncidentSerializer
+    permission_classes = [IsOwnerRole]
 
     @extend_schema(request=None, responses=DamageIncidentSerializer)
     @action(detail=True, methods=["post"], url_path="approve")
@@ -412,6 +428,7 @@ class PayrollRecordViewSet(viewsets.ReadOnlyModelViewSet):
 
     queryset = PayrollRecord.objects.select_related("employee").all()
     serializer_class = PayrollRecordSerializer
+    permission_classes = [IsOwnerRole]
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -457,6 +474,7 @@ class ConsumableItemViewSet(viewsets.ModelViewSet):
 
     queryset = ConsumableItem.objects.all()
     serializer_class = ConsumableItemSerializer
+    permission_classes = [IsOwnerRole]
     pagination_class = None
 
     def get_queryset(self):
@@ -510,6 +528,7 @@ class ConsumableUsageViewSet(viewsets.ReadOnlyModelViewSet):
 
     queryset = ConsumableUsage.objects.select_related("consumable", "job_card").all()
     serializer_class = ConsumableUsageSerializer
+    permission_classes = [IsOwnerRole]
 
 
 class OfferCampaignViewSet(viewsets.ModelViewSet):
@@ -517,6 +536,7 @@ class OfferCampaignViewSet(viewsets.ModelViewSet):
 
     queryset = OfferCampaign.objects.prefetch_related("logs").all()
     serializer_class = OfferCampaignSerializer
+    permission_classes = [IsOwnerRole]
 
     @extend_schema(
         parameters=[
@@ -553,6 +573,8 @@ class OfferCampaignViewSet(viewsets.ModelViewSet):
 class WhatsAppOptOutView(APIView):
     """Handle customer STOP/START opt-out replies for Meta WhatsApp compliance."""
 
+    permission_classes = [IsOwnerRole]
+
     @extend_schema(
         request=WhatsAppOptOutRequestSerializer,
         responses={200: OpenApiTypes.OBJECT},
@@ -565,6 +587,8 @@ class WhatsAppOptOutView(APIView):
 
 class ExecutiveAnalyticsView(APIView):
     """Owner dashboard metrics: revenue split, bay utilization, loyalty liability, churn, and technician productivity."""
+
+    permission_classes = [IsOwnerRole]
 
     @extend_schema(responses={200: OpenApiTypes.OBJECT})
     def get(self, request):
@@ -584,6 +608,7 @@ class EnquiryViewSet(viewsets.ModelViewSet):
 
     queryset = Enquiry.objects.select_related("converted_job_card").all()
     serializer_class = EnquirySerializer
+    permission_classes = [IsOwnerRole]
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -598,6 +623,7 @@ class CashbookTransactionViewSet(viewsets.ModelViewSet):
 
     queryset = CashbookTransaction.objects.select_related("employee", "job_card").all()
     serializer_class = CashbookTransactionSerializer
+    permission_classes = [IsOwnerRole]
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -617,6 +643,7 @@ class EstimateViewSet(viewsets.ModelViewSet):
 
     queryset = Estimate.objects.select_related("converted_job_card").all()
     serializer_class = EstimateSerializer
+    permission_classes = [IsOwnerRole]
 
     @extend_schema(
         request=EstimateCreateRequestSerializer,
@@ -669,6 +696,7 @@ class PickupDropRequestViewSet(viewsets.ModelViewSet):
         "assigned_driver", "job_card"
     ).all()
     serializer_class = PickupDropRequestSerializer
+    permission_classes = [IsOwnerRole]
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -693,3 +721,4 @@ class WarrantyTrackerViewSet(viewsets.ReadOnlyModelViewSet):
         "vehicle", "job_card", "service"
     ).order_by("valid_until")
     serializer_class = WarrantyTrackerSerializer
+    permission_classes = [IsOwnerRole]

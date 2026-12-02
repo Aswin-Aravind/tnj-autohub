@@ -1,4 +1,5 @@
 from decimal import Decimal
+from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 
@@ -167,6 +168,13 @@ class Employee(models.Model):
 
     name = models.CharField(max_length=100)
     phone = models.CharField(max_length=15, unique=True)
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="employee_profile",
+    )
     role = models.CharField(max_length=20, choices=Role.choices, default=Role.WASHER)
     skills = models.JSONField(default=list, blank=True)
     base_monthly_salary = models.DecimalField(

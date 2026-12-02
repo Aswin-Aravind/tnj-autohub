@@ -10,6 +10,7 @@ import {
   Wrench,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import LoadingSpinner from './LoadingSpinner'
 
 const VEHICLE_CLASSES = [
   { value: 'HATCHBACK', label: 'Hatchback' },
@@ -51,6 +52,7 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
   const [belongingsAck, setBelongingsAck] = useState(false)
   const [advancePaid, setAdvancePaid] = useState('0')
 
+  const [loadingCatalog, setLoadingCatalog] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [feedback, setFeedback] = useState(null)
 
@@ -63,6 +65,7 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
   }, [initialLead])
 
   useEffect(() => {
+    setLoadingCatalog(true)
     Promise.all([
       apiClient.get('/services/'),
       apiClient.get('/bays/'),
@@ -80,6 +83,7 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
       .catch(() => {
         setFeedback({ type: 'error', text: 'Failed to load services or bays from API.' })
       })
+      .finally(() => setLoadingCatalog(false))
   }, [])
 
   // Debounced Trie autocomplete
@@ -231,6 +235,10 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
   const currentStamps = selectedVehicle?.wash_stamps ?? 0
   const isSixthWashFree = selectedVehicle && currentStamps >= loyaltyTarget
 
+  if (loadingCatalog) {
+    return <LoadingSpinner label="Loading services, bays, and staff..." />
+  }
+
   return (
     <form onSubmit={handleSubmit} className="grid gap-6 lg:grid-cols-3">
       {/* Left 2 Columns */}
@@ -255,7 +263,7 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
               1. Plate-First Check-In &amp; Loyalty
             </h2>
             <span className="rounded-full bg-zinc-950 px-2.5 py-0.5 text-[11px] font-semibold text-yellow-400">
-              Trie Autocomplete
+              Quick Plate Search
             </span>
           </div>
 
@@ -533,7 +541,7 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
                 <span>Assigned Bay</span>
                 {recommendedBay && (
                   <span className="text-[11px] font-bold text-yellow-400">
-                    Min-Heap: {recommendedBay.name}
+                    Suggested: {recommendedBay.name}
                   </span>
                 )}
               </label>
@@ -542,7 +550,7 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
                 onChange={(e) => setBayId(e.target.value)}
                 className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
               >
-                <option value="">Auto-Assign via Min-Heap</option>
+                <option value="">Auto-Pick Free Bay</option>
                 {bays.map((b) => (
                   <option key={b.id} value={b.id}>
                     {b.name} ({b.is_available_now ? 'Free Now' : 'Busy'})

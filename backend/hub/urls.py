@@ -1,6 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
+from .auth_views import CreateEmployeeLoginView, LoginView, MeView, RefreshJWTView
 from .views import (
     AttendanceRecordViewSet,
     BayViewSet,
@@ -49,6 +50,14 @@ router.register(r"warranties", WarrantyTrackerViewSet, basename="warranty")
 
 urlpatterns = [
     path("health/", health_check, name="health-check"),
+    path("auth/login/", LoginView.as_view(), name="auth-login"),
+    path("auth/refresh/", RefreshJWTView.as_view(), name="auth-refresh"),
+    path("auth/me/", MeView.as_view(), name="auth-me"),
+    path(
+        "auth/create-account/",
+        CreateEmployeeLoginView.as_view(),
+        name="auth-create-account",
+    ),
     path("settings/", ShopSettingsView.as_view(), name="shop-settings"),
     path("whatsapp/opt-out/", WhatsAppOptOutView.as_view(), name="whatsapp-opt-out"),
     path(

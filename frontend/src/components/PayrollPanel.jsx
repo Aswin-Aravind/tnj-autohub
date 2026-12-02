@@ -4,11 +4,13 @@ import {
   Calendar,
   CheckCircle2,
   DollarSign,
+  KeyRound,
   Play,
   ShieldCheck,
   XCircle,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import LoadingSpinner from './LoadingSpinner'
 
 function currentYearMonth() {
   const now = new Date()
@@ -41,9 +43,16 @@ export default function PayrollPanel() {
   const [dmgDesc, setDmgDesc] = useState('')
 
   const [feedback, setFeedback] = useState(null)
+  const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
 
+  // Create staff login form
+  const [loginEmpId, setLoginEmpId] = useState('')
+  const [loginUsername, setLoginUsername] = useState('')
+  const [loginPassword, setLoginPassword] = useState('')
+
   const loadAll = async () => {
+    setLoading(true)
     try {
       const [empRes, payRes, dmgRes, advRes, attRes, cfgRes] = await Promise.all([
         apiClient.get('/employees/'),
@@ -58,6 +67,7 @@ export default function PayrollPanel() {
       if (!attEmp && emps[0]) setAttEmp(String(emps[0].id))
       if (!advEmp && emps[0]) setAdvEmp(String(emps[0].id))
       if (!dmgEmp && emps[0]) setDmgEmp(String(emps[0].id))
+      if (!loginEmpId && emps[0]) setLoginEmpId(String(emps[0].id))
 
       setPayrolls(payRes.data?.results || payRes.data || [])
       setDamages(dmgRes.data?.results || dmgRes.data || [])
@@ -68,6 +78,8 @@ export default function PayrollPanel() {
       }
     } catch {
       setFeedback({ type: 'error', text: 'Failed to load payroll data.' })
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -166,6 +178,32 @@ export default function PayrollPanel() {
     await loadAll()
   }
 
+  const handleCreateStaffLogin = async (e) => {
+    e.preventDefault()
+    if (!loginEmpId || !loginUsername.trim() || !loginPassword) return
+    setFeedback(null)
+    try {
+      const res = await apiClient.post('/auth/create-account/', {
+        employee_id: Number(loginEmpId),
+        username: loginUsername.trim(),
+        password: loginPassword,
+      })
+      setLoginUsername('')
+      setLoginPassword('')
+      setFeedback({ type: 'success', text: res.data.detail })
+      await loadAll()
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err.response?.data?.detail || 'Could not create employee login.',
+      })
+    }
+  }
+
+  if (loading && employees.length === 0) {
+    return <LoadingSpinner label="Loading staff and payroll..." />
+  }
+
   return (
     <div className="space-y-6">
       {feedback && (
@@ -192,22 +230,31 @@ export default function PayrollPanel() {
               <strong>{capPercent}% capped</strong> damage rollover.
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="month"
-              value={monthStr}
-              onChange={(e) => setMonthStr(e.target.value)}
-              className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
-            />
-            <input
-              type="number"
-              min="1"
-              max="31"
-              value={workingDays}
-              onChange={(e) => setWorkingDays(e.target.value)}
-              title="Working days in month"
-              className="w-20 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm"
-            />
+          <div className="flex flex-wrap items-end gap-3">
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-zinc-600">
+                Payroll Month
+              </label>
+              <input
+                type="month"
+                value={monthStr}
+                onChange={(e) => setMonthStr(e.target.value)}
+                className="rounded-lg border border-zinc-300 px-3 py-1.5 text-sm"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] font-semibold text-zinc-600">
+                Working Days in Month
+              </label>
+              <input
+                type="number"
+                min="1"
+                max="31"
+                value={workingDays}
+                onChange={(e) => setWorkingDays(e.target.value)}
+                className="w-28 rounded-lg border border-zinc-300 px-2.5 py-1.5 text-sm"
+              />
+            </div>
             <button
               type="button"
               onClick={handleGeneratePayroll}
@@ -478,6 +525,54 @@ export default function PayrollPanel() {
           </button>
         </form>
       </div>
+
+      {/* Staff Login & PIN Manager */}
+      <form
+        onSubmit={handleCreateStaffLogin}
+        className="rounded-xl border border-zinc-800 bg-zinc-950 p-5 text-white shadow-sm"
+      >
+        <h3 className="mb-3 flex items-center gap-2 text-sm font-bold text-yellow-400">
+          <KeyRound className="h-4 w-4" />
+          Set / Reset Staff Login Credentials
+        </h3>
+        <div className="grid gap-3 sm:grid-cols-4">
+          <select
+            value={loginEmpId}
+            onChange={(e) => setLoginEmpId(e.target.value)}
+            className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
+          >
+            {employees.length === 0 ? (
+              <option value="">No staff found</option>
+            ) : (
+              employees.map((e) => (
+                <option key={e.id} value={e.id}>
+                  {e.name} {e.login_username ? `(@${e.login_username})` : '(No login)'}
+                </option>
+              ))
+            )}
+          </select>
+          <input
+            type="text"
+            placeholder="Login Username (e.g. bibin)"
+            value={loginUsername}
+            onChange={(e) => setLoginUsername(e.target.value)}
+            className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
+          />
+          <input
+            type="password"
+            placeholder="Password / PIN (min 4 chars)"
+            value={loginPassword}
+            onChange={(e) => setLoginPassword(e.target.value)}
+            className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-white"
+          />
+          <button
+            type="submit"
+            className="rounded-lg bg-yellow-400 px-4 py-2 text-xs font-bold text-zinc-950 hover:bg-yellow-300"
+          >
+            Save Staff Login
+          </button>
+        </div>
+      </form>
 
       {/* Damage Rollover Ledger */}
       <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">

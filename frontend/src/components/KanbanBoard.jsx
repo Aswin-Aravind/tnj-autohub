@@ -9,6 +9,16 @@ import {
   ShieldAlert,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import LoadingSpinner from './LoadingSpinner'
+
+const STAGE_LABELS = {
+  WASH_DECON: 'Wash & Iron Decon',
+  CLAY_PREP: 'Clay Bar & Masking',
+  PAINT_CORRECTION: 'Multi-Stage Polishing',
+  COATING_APPLICATION: 'Ceramic / PPF Application',
+  IR_CURING: 'IR Curing Booth',
+  FINAL_QC: 'Final Quality Check',
+}
 
 const COLUMNS = [
   { id: 'CHECKED_IN', title: 'Checked In', next: 'IN_BAY', nextLabel: 'Start in Bay' },
@@ -128,20 +138,24 @@ export default function KanbanBoard({ refreshTrigger }) {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900">Live Bay &amp; Workflow Kanban</h2>
-          <p className="text-xs text-slate-500">
-            Enforces Detailing DAG order, Final QC sign-off, and vehicle-locked 5+1 billing.
+          <h2 className="text-lg font-bold text-zinc-950">Live Bay Board</h2>
+          <p className="text-xs text-zinc-500">
+            Tracks wash &amp; detailing steps, Quality Check sign-off, and 5+1 billing.
           </p>
         </div>
         <button
           type="button"
           onClick={loadBoard}
-          className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          className="flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           Refresh Board
         </button>
       </div>
+
+      {loading && jobs.length === 0 && (
+        <LoadingSpinner label="Loading bay board..." />
+      )}
 
       {error && (
         <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-800">
@@ -267,11 +281,13 @@ export default function KanbanBoard({ refreshTrigger }) {
                         </p>
                       </div>
 
-                      {/* Detailing DAG stepper */}
+                      {/* Detailing Stage Stepper */}
                       {job.current_detailing_stage && (
                         <div className="mt-2 rounded border border-zinc-800 bg-zinc-950 p-2 text-white">
                           <p className="text-[10px] font-bold uppercase text-yellow-400">
-                            DAG Stage: {job.current_detailing_stage}
+                            Current Step:{' '}
+                            {STAGE_LABELS[job.current_detailing_stage] ||
+                              job.current_detailing_stage}
                           </p>
                           {job.next_detailing_stages?.length > 0 && (
                             <div className="mt-1 flex flex-wrap gap-1">

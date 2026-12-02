@@ -1,88 +1,140 @@
-import { BookOpen, ShieldCheck } from 'lucide-react'
+import {
+  Award,
+  Car,
+  CheckCircle2,
+  ClipboardCheck,
+  CreditCard,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react'
 
-const APP_STEPS = [
+const DAILY_CHECKLIST = [
   {
-    title: '1. Home Dashboard',
-    desc: 'View active jobs, pending bills, enquiries, and jump quickly to Check-In, Quotes, Cashbook, or Pickup/Drop.',
+    step: '1. Check-In Every Vehicle',
+    detail:
+      'Open "Check-In", type the plate number to auto-fill returning customers, pick the services, and choose the suggested free bay.',
   },
   {
-    title: '2. Create a New Job Card (5+1 Loyalty)',
-    desc: 'Type the plate number (e.g. KL07...). Existing vehicles show their stamp count (0-5). On the 6th Full Body Wash, the base wash is discounted 100% automatically — locked to that plate only.',
+    step: '2. Move Cars on the Bay Board',
+    detail:
+      'As work progresses, move the card from Checked In -> Washing / Detailing -> Final Inspection -> Ready for Pickup.',
   },
   {
-    title: '3. Walkaround Photos & Belongings',
-    desc: 'Record pre-existing scratches/dents and customer belongings at check-in, and upload walkaround photos on the Job Card.',
-  },
-  {
-    title: '4. Bay Kanban & Detailing Order',
-    desc: 'Move cars across Checked In -> In Bay -> Final QC -> Ready -> Delivered. Detailing jobs enforce stage order (Wash -> Clay -> Polishing -> Ceramic/PPF -> IR Cure -> QC).',
-  },
-  {
-    title: '5. Final QC Gate & WhatsApp Alerts',
-    desc: 'A supervisor must approve Final QC before marking a vehicle Ready. Ready alerts, invoices, and stamp passes log automatically to WhatsApp Outbox.',
-  },
-  {
-    title: '6. Payments, Bills & Cashbook',
-    desc: 'Record Cash + UPI + Card split payments, print customer bills, and log shop expenses (electricity, chemicals, rent) in the Cashbook.',
-  },
-  {
-    title: '7. Attendance, Payroll & 20% Damage Cap',
-    desc: 'Log staff leaves, salary advances, and owner-approved damage incidents. Monthly payroll deducts damages up to the 20% cap and rolls any balance forward.',
-  },
-  {
-    title: '8. Quotes, Enquiries & Warranties',
-    desc: 'Save customer leads in Enquiries, send formal Price Quotes (convert to Job Card in one tap), and track Ceramic/PPF warranty expiry dates.',
+    step: '3. Collect Payment at Delivery',
+    detail:
+      'Open "Payments", collect Cash or UPI/GPay, and close the Job Card. Customer gets an automatic receipt & loyalty stamp.',
   },
 ]
 
-const SHOP_SOPS = [
-  'Full Body Wash: Pre-rinse -> Snow foam dwell -> Two-bucket wash -> Wheel arches -> Microfiber blow-dry.',
-  'Underbody Coating: Must use Hydraulic Lift bay (Wash Bay 2); degrease & dry fully before rubberized spray.',
-  'Car Polishing & Ceramic: Follow Wash Decon -> Clay Bar -> Paint Correction -> Alcohol Wipe -> Ceramic -> IR Curing Booth.',
-  'PPF Installation: Dust-free booth, panel edge wrap inspection, and record film roll serial/usage in Consumables.',
+const SHOP_RULES = [
+  {
+    icon: Award,
+    title: '5 + 1 Loyalty Wash Pass',
+    text: 'Every paid wash automatically adds 1 stamp. On the 6th wash (after 5 stamps), apply the free wash at checkout.',
+  },
+  {
+    icon: ShieldCheck,
+    title: 'Ceramic & PPF Warranty',
+    text: 'Check-In automatically records warranty expiry dates for Ceramic Coating and PPF packages.',
+  },
+  {
+    icon: Sparkles,
+    title: 'Staff vs. Owner Access',
+    text: 'Staff logins only show Home, Check-In, Bay Board, Payments, and this Guide. Payroll, Stock, Quotes, Leads, Offers, and Analytics require an Owner login.',
+  },
 ]
 
-export default function StaffGuidePanel() {
+export default function StaffGuidePanel({ onNavigate }) {
   return (
-    <div className="space-y-6">
-      <section className="rounded-xl border border-zinc-200 bg-white p-5 shadow-sm">
-        <h2 className="flex items-center gap-2 text-lg font-bold text-zinc-950">
-          <BookOpen className="h-5 w-5 text-yellow-500" />
-          T&amp;J AutoHub Staff Quick Guide
-        </h2>
-        <p className="mt-1 text-xs text-zinc-500">
-          Step-by-step guide for front-desk staff, wash technicians, and detailing specialists.
-        </p>
+    <div className="mx-auto max-w-4xl space-y-6">
+      <div className="rounded-2xl bg-zinc-950 p-6 text-white shadow-sm ring-1 ring-yellow-400/25">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-yellow-400/15 px-3 py-1 text-xs font-bold text-yellow-400">
+              <ClipboardCheck className="h-3.5 w-3.5" />
+              T&amp;J AutoHub &bull; 1-Page Shop Guide
+            </span>
+            <h1 className="mt-2 text-2xl font-extrabold">Daily Counter &amp; Bay Checklist</h1>
+            <p className="mt-1 text-sm text-zinc-300">
+              Simple 3-step routine for front-desk staff and bay technicians at Ayamkudy.
+            </p>
+          </div>
+          {onNavigate && (
+            <button
+              type="button"
+              onClick={() => onNavigate('intake')}
+              className="inline-flex items-center gap-2 rounded-xl bg-yellow-400 px-4 py-2.5 text-sm font-bold text-zinc-950 hover:bg-yellow-300"
+            >
+              <Car className="h-4 w-4" />
+              Start Check-In
+            </button>
+          )}
+        </div>
+      </div>
 
-        <div className="mt-4 grid gap-3 sm:grid-cols-2">
-          {APP_STEPS.map((s) => (
+      {/* 3-Step Daily Checklist */}
+      <section className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-xs">
+        <h2 className="mb-4 text-base font-bold text-zinc-950">3-Step Job Workflow</h2>
+        <div className="grid gap-3 md:grid-cols-3">
+          {DAILY_CHECKLIST.map((item) => (
             <div
-              key={s.title}
+              key={item.step}
               className="rounded-xl border border-zinc-200 bg-zinc-50 p-4"
             >
-              <h3 className="text-sm font-bold text-zinc-950">{s.title}</h3>
-              <p className="mt-1 text-xs leading-relaxed text-zinc-600">{s.desc}</p>
+              <p className="flex items-center gap-2 text-sm font-bold text-zinc-950">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                {item.step}
+              </p>
+              <p className="mt-2 text-xs leading-relaxed text-zinc-600">{item.detail}</p>
             </div>
           ))}
         </div>
       </section>
 
-      <section className="rounded-xl border border-zinc-800 bg-zinc-950 p-5 text-white shadow-sm">
-        <h3 className="flex items-center gap-2 text-base font-bold text-yellow-400">
-          <ShieldCheck className="h-5 w-5 text-yellow-400" />
-          Workshop Service SOP Checklist
-        </h3>
-        <ul className="mt-3 space-y-2 text-xs text-zinc-100">
-          {SHOP_SOPS.map((sop) => (
-            <li
-              key={sop}
-              className="rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2.5 font-medium"
+      {/* Key Shop Rules */}
+      <section className="grid gap-4 md:grid-cols-3">
+        {SHOP_RULES.map((rule) => {
+          const Icon = rule.icon
+          return (
+            <div
+              key={rule.title}
+              className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-xs"
             >
-              {sop}
-            </li>
-          ))}
-        </ul>
+              <div className="mb-2 inline-flex h-9 w-9 items-center justify-center rounded-xl bg-zinc-950 text-yellow-400">
+                <Icon className="h-4 w-4" />
+              </div>
+              <h3 className="text-sm font-bold text-zinc-950">{rule.title}</h3>
+              <p className="mt-1.5 text-xs leading-relaxed text-zinc-600">{rule.text}</p>
+            </div>
+          )
+        })}
       </section>
+
+      {/* Quick Shortcuts */}
+      {onNavigate && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-200 bg-white p-4">
+          <p className="text-xs font-medium text-zinc-600">
+            Need to close a bill right now? Jump straight to the payment screen.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => onNavigate('kanban')}
+              className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-bold text-zinc-800 hover:bg-zinc-50"
+            >
+              Open Bay Board
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('payments')}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-950 px-3 py-1.5 text-xs font-bold text-yellow-400 hover:bg-zinc-800"
+            >
+              <CreditCard className="h-3.5 w-3.5" />
+              Go to Payments
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

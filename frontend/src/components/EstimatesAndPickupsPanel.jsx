@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ArrowRight, CheckCircle2, FileText, Truck } from 'lucide-react'
 import apiClient from '../api/client'
+import LoadingSpinner from './LoadingSpinner'
 
 const VEHICLE_CLASSES = [
   { value: 'HATCHBACK', label: 'Hatchback' },
@@ -17,6 +18,7 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
   const [pickups, setPickups] = useState([])
   const [employees, setEmployees] = useState([])
   const [pickupFilter, setPickupFilter] = useState('ALL')
+  const [loading, setLoading] = useState(true)
   const [feedback, setFeedback] = useState(null)
 
   // Estimate form
@@ -39,6 +41,7 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
   const [pkDriver, setPkDriver] = useState('')
 
   const loadData = async () => {
+    setLoading(true)
     try {
       const [svcRes, estRes, pkRes, empRes] = await Promise.all([
         apiClient.get('/services/'),
@@ -52,6 +55,8 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
       setEmployees(empRes.data || [])
     } catch {
       setFeedback({ type: 'error', text: 'Failed to load estimates and pickups.' })
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -197,7 +202,9 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
         </div>
       )}
 
-      {subTab === 'estimates' ? (
+      {loading && services.length === 0 ? (
+        <LoadingSpinner label="Loading quotes and pickups..." />
+      ) : subTab === 'estimates' ? (
         <div className="grid gap-6 lg:grid-cols-3">
           <form
             onSubmit={handleCreateEstimate}
@@ -269,22 +276,32 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
                 })}
               </div>
             </div>
-            <input
-              type="number"
-              min="0"
-              step="0.01"
-              placeholder="Discount (Rs.)"
-              value={estDiscount}
-              onChange={(e) => setEstDiscount(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
-            <textarea
-              rows={2}
-              placeholder="Quote notes..."
-              value={estNotes}
-              onChange={(e) => setEstNotes(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-zinc-700">
+                Discount / Extra Off (&#8377;)
+              </label>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                placeholder="0.00"
+                value={estDiscount}
+                onChange={(e) => setEstDiscount(e.target.value)}
+                className="w-full rounded-lg border border-zinc-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-zinc-700">
+                Quote Notes (Optional)
+              </label>
+              <textarea
+                rows={2}
+                placeholder="e.g. Valid for 14 days, includes free inspection..."
+                value={estNotes}
+                onChange={(e) => setEstNotes(e.target.value)}
+                className="w-full rounded-lg border border-zinc-300 px-3 py-2 text-sm"
+              />
+            </div>
             <button
               type="submit"
               className="w-full rounded-lg bg-yellow-400 py-2 text-sm font-bold text-zinc-950 hover:bg-yellow-300"
