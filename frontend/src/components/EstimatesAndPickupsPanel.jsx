@@ -2,14 +2,7 @@ import { useEffect, useState } from 'react'
 import { ArrowRight, CheckCircle2, FileText, Truck } from 'lucide-react'
 import apiClient from '../api/client'
 import LoadingSpinner from './LoadingSpinner'
-
-const VEHICLE_CLASSES = [
-  { value: 'HATCHBACK', label: 'Hatchback' },
-  { value: 'SEDAN', label: 'Sedan' },
-  { value: 'COMPACT_SUV', label: 'Compact SUV' },
-  { value: 'FULL_SUV', label: 'Full SUV / MUV' },
-  { value: 'LUXURY', label: 'Luxury / Exotic' },
-]
+import VehicleSelector, { VEHICLE_CLASSES } from './VehicleSelector'
 
 export default function EstimatesAndPickupsPanel({ onJobConverted }) {
   const [subTab, setSubTab] = useState('estimates')
@@ -225,32 +218,19 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
               onChange={(e) => setEstPhone(e.target.value)}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                type="text"
-                placeholder="Plate (optional)"
-                value={estPlate}
-                onChange={(e) => setEstPlate(e.target.value.toUpperCase())}
-                className="rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase"
-              />
-              <select
-                value={estClass}
-                onChange={(e) => setEstClass(e.target.value)}
-                className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              >
-                {VEHICLE_CLASSES.map((v) => (
-                  <option key={v.value} value={v.value}>
-                    {v.label}
-                  </option>
-                ))}
-              </select>
-            </div>
             <input
               type="text"
-              placeholder="Make & Model (e.g. Honda City)"
-              value={estModel}
-              onChange={(e) => setEstModel(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              placeholder="Plate (optional)"
+              value={estPlate}
+              onChange={(e) => setEstPlate(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase"
+            />
+            <VehicleSelector
+              compact
+              makeModel={estModel}
+              vehicleClass={estClass}
+              onChangeMakeModel={setEstModel}
+              onChangeVehicleClass={setEstClass}
             />
             <div className="space-y-1">
               <p className="text-xs font-semibold text-slate-600">Select Services *</p>

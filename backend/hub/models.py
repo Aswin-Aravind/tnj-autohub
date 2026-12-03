@@ -45,6 +45,8 @@ class Vehicle(models.Model):
         COMPACT_SUV = "COMPACT_SUV", "Compact SUV"
         FULL_SUV = "FULL_SUV", "Full SUV / MUV"
         LUXURY = "LUXURY", "Luxury / Exotic"
+        BIKE = "BIKE", "Bike / Scooter"
+        SUPERBIKE = "SUPERBIKE", "Superbike / Cruiser"
 
     registration_number = models.CharField(max_length=20, unique=True, db_index=True)
     make_model = models.CharField(max_length=100, blank=True)
@@ -297,15 +299,25 @@ class JobCardService(models.Model):
 
 
 class IntakePhoto(models.Model):
-    """Walkaround photo evidence captured at check-in to protect against false claims."""
+    """Walkaround photo evidence captured before and after service."""
+
+    class PhotoStage(models.TextChoices):
+        BEFORE = "BEFORE", "Before Service"
+        AFTER = "AFTER", "After Service"
 
     job_card = models.ForeignKey(
         JobCard, on_delete=models.CASCADE, related_name="photos"
     )
     image = models.FileField(upload_to="intake_photos/%Y/%m/")
+    photo_stage = models.CharField(
+        max_length=10, choices=PhotoStage.choices, default=PhotoStage.BEFORE
+    )
     panel_label = models.CharField(max_length=60)
     notes = models.CharField(max_length=255, blank=True)
     captured_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-captured_at"]
 
     def __str__(self):
         return f"{self.job_card.job_number} - {self.panel_label}"

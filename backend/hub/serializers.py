@@ -2,6 +2,7 @@ from decimal import Decimal
 from rest_framework import serializers
 
 from .dsa_engine import DetailingStageDAG
+from .validators import validate_indian_plate
 from .models import (
     AttendanceRecord,
     Bay,
@@ -207,7 +208,15 @@ class JobCardServiceSerializer(serializers.ModelSerializer):
 class IntakePhotoSerializer(serializers.ModelSerializer):
     class Meta:
         model = IntakePhoto
-        fields = ["id", "job_card", "image", "panel_label", "notes", "captured_at"]
+        fields = [
+            "id",
+            "job_card",
+            "image",
+            "photo_stage",
+            "panel_label",
+            "notes",
+            "captured_at",
+        ]
         read_only_fields = ["id", "job_card", "captured_at"]
 
 
@@ -303,6 +312,13 @@ class JobCheckInRequestSerializer(serializers.Serializer):
     extra_discount = serializers.DecimalField(
         max_digits=10, decimal_places=2, required=False, default=Decimal("0.00")
     )
+
+    def validate_registration_number(self, value: str) -> str:
+        try:
+            return validate_indian_plate(value)
+        except Exception as exc:
+            msg = exc.messages[0] if hasattr(exc, "messages") else str(exc)
+            raise serializers.ValidationError(msg)
 
 
 class JobTransitionRequestSerializer(serializers.Serializer):

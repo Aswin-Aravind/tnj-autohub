@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
   Award,
+  Camera,
   Car,
   CheckCircle2,
   Clock,
@@ -8,17 +10,12 @@ import {
   ShieldCheck,
   Sparkles,
   Wrench,
+  X,
 } from 'lucide-react'
 import apiClient from '../api/client'
 import LoadingSpinner from './LoadingSpinner'
-
-const VEHICLE_CLASSES = [
-  { value: 'HATCHBACK', label: 'Hatchback' },
-  { value: 'SEDAN', label: 'Sedan' },
-  { value: 'COMPACT_SUV', label: 'Compact SUV' },
-  { value: 'FULL_SUV', label: 'Full SUV / MUV' },
-  { value: 'LUXURY', label: 'Luxury / Exotic' },
-]
+import VehicleSelector, { VEHICLE_CLASSES } from './VehicleSelector'
+import { sanitizePlateInput, validateIndianPlate } from '../utils/plateValidator'
 
 const CATEGORY_LABELS = {
   EXPRESS_WASH: 'Express & Fast-Track',
@@ -32,10 +29,16 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
   const [employees, setEmployees] = useState([])
   const [loyaltyTarget, setLoyaltyTarget] = useState(5)
 
-  // Plate autocomplete (Trie)
+  // Plate autocomplete
   const [plateInput, setPlateInput] = useState('')
   const [suggestions, setSuggestions] = useState([])
   const [selectedVehicle, setSelectedVehicle] = useState(null)
+  const plateInputRef = useRef(null)
+  const isComposingPlateRef = useRef(false)
+
+  // Before-service photos queued during Check-In
+  const [beforePhotos, setBeforePhotos] = useState([])
+  const [beforePhotoLabel, setBeforePhotoLabel] = useState('Full Walkaround')
 
   // Form state
   const [ownerName, setOwnerName] = useState('')
@@ -58,7 +61,7 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
 
   useEffect(() => {
     if (!initialLead) return
-    if (initialLead.vehicle_plate) setPlateInput(initialLead.vehicle_plate)
+    if (initialLead.vehicle_plate) setPlateInput(sanitizePlateInput(initialLead.vehicle_plate))
     if (initialLead.customer_name) setOwnerName(initialLead.customer_name)
     if (initialLead.phone) setWhatsappNumber(initialLead.phone)
     if (initialLead.vehicle_class) setVehicleClass(initialLead.vehicle_class)
@@ -86,21 +89,23 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
       .finally(() => setLoadingCatalog(false))
   }, [])
 
-  // Debounced Trie autocomplete
+  // Debounced plate autocomplete
+  const cleanPlate = useMemo(() => sanitizePlateInput(plateInput), [plateInput])
+  const plateCheck = useMemo(() => validateIndianPlate(cleanPlate), [cleanPlate])
+
   useEffect(() => {
-    const clean = plateInput.trim()
-    if (clean.length < 2) {
+    if (cleanPlate.length < 2) {
       setSuggestions([])
       return
     }
     const timer = setTimeout(() => {
       apiClient
-        .get(`/vehicles/autocomplete/?q=${encodeURIComponent(clean)}`)
+        .get(`/vehicles/autocomplete/?q=${encodeURIComponent(cleanPlate)}`)
         .then((res) => setSuggestions(res.data?.results || []))
         .catch(() => setSuggestions([]))
     }, 220)
     return () => clearTimeout(timer)
-  }, [plateInput])
+  }, [cleanPlate])
 
   // Min-Heap bay recommendation whenever selected services change
   useEffect(() => {
@@ -173,11 +178,66 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
     }
   }, [services, selectedServiceIds, vehicleClass, selectedVehicle, loyaltyTarget])
 
+  const handlePlateChange = (e) => {
+    const raw = e.target.value
+    if (e.nativeEvent?.isComposing || isComposingPlateRef.current) {
+      // Leave mobile IME composing buffer untouched so prefixes like "KL" are not wiped
+      setPlateInput(raw)
+      return
+    }
+
+    const cursor = e.target.selectionStart ?? raw.length
+    const cleaned = sanitizePlateInput(raw)
+    const strippedSomething = cleaned !== raw.toUpperCase()
+    setPlateInput(cleaned)
+
+    if (selectedVehicle && cleaned !== selectedVehicle.registration_number) {
+      setSelectedVehicle(null)
+    }
+
+    if (strippedSomething && plateInputRef.current) {
+      const validBeforeCursor = sanitizePlateInput(raw.slice(0, cursor)).length
+      requestAnimationFrame(() => {
+        if (plateInputRef.current && document.activeElement === plateInputRef.current) {
+          plateInputRef.current.setSelectionRange(validBeforeCursor, validBeforeCursor)
+        }
+      })
+    }
+  }
+
+  const handleBeforePhotosPicked = (fileList) => {
+    if (!fileList || fileList.length === 0) return
+    const next = Array.from(fileList).map((file) => ({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      file,
+      previewUrl: URL.createObjectURL(file),
+      panelLabel: beforePhotoLabel,
+    }))
+    setBeforePhotos((prev) => [...prev, ...next])
+  }
+
+  const removeQueuedBeforePhoto = (id) => {
+    setBeforePhotos((prev) => {
+      const target = prev.find((p) => p.id === id)
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+      return prev.filter((p) => p.id !== id)
+    })
+  }
+
   const handleSubmit = async (e) => {
     e.preventDefault()
     setFeedback(null)
-    if (!plateInput.trim() || !ownerName.trim() || !whatsappNumber.trim()) {
-      setFeedback({ type: 'error', text: 'Plate number, owner name, and WhatsApp number are required.' })
+    const sanitized = sanitizePlateInput(plateInput)
+    setPlateInput(sanitized)
+
+    const validation = validateIndianPlate(sanitized)
+    if (!validation.valid) {
+      setFeedback({ type: 'error', text: validation.error })
+      plateInputRef.current?.focus()
+      return
+    }
+    if (!ownerName.trim() || !whatsappNumber.trim()) {
+      setFeedback({ type: 'error', text: 'Owner name and WhatsApp number are required.' })
       return
     }
     if (selectedServiceIds.length === 0) {
@@ -188,7 +248,7 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
     setSubmitting(true)
     try {
       const res = await apiClient.post('/jobs/', {
-        registration_number: plateInput.trim(),
+        registration_number: validation.normalized,
         owner_name: ownerName.trim(),
         whatsapp_number: whatsappNumber.trim(),
         vehicle_class: vehicleClass,
@@ -203,9 +263,32 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
         advance_paid: Number(advancePaid || 0).toFixed(2),
       })
 
+      let failedPhotos = 0
+      for (const item of beforePhotos) {
+        const form = new FormData()
+        form.append('image', item.file)
+        form.append('photo_stage', 'BEFORE')
+        form.append('panel_label', item.panelLabel || 'Full Walkaround')
+        try {
+          await apiClient.post(`/jobs/${res.data.id}/photos/`, form, {
+            headers: { 'Content-Type': 'multipart/form-data' },
+          })
+        } catch {
+          failedPhotos += 1
+        }
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+      }
+
+      const photoNote =
+        beforePhotos.length > 0
+          ? failedPhotos === 0
+            ? ` Uploaded ${beforePhotos.length} Before photo(s).`
+            : ` ${beforePhotos.length - failedPhotos} Before photo(s) uploaded (${failedPhotos} failed).`
+          : ''
+
       setFeedback({
         type: 'success',
-        text: `Job Card ${res.data.job_number} checked in for ${res.data.vehicle_detail.registration_number}!`,
+        text: `Job Card ${res.data.job_number} checked in for ${res.data.vehicle_detail.registration_number}!${photoNote}`,
       })
       setPlateInput('')
       setSelectedVehicle(null)
@@ -220,12 +303,14 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
       setBelongingsNotes('')
       setBelongingsAck(false)
       setAdvancePaid('0')
+      setBeforePhotos([])
       if (onJobCreated) onJobCreated(res.data)
     } catch (err) {
+      const regErr = err.response?.data?.registration_number?.[0]
       const detail = err.response?.data?.detail
       setFeedback({
         type: 'error',
-        text: Array.isArray(detail) ? detail.join(', ') : detail || 'Check-in failed.',
+        text: regErr || (Array.isArray(detail) ? detail.join(', ') : detail) || 'Check-in failed.',
       })
     } finally {
       setSubmitting(false)
@@ -269,22 +354,62 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
 
           <div className="relative mb-4">
             <label className="mb-1 block text-xs font-bold uppercase tracking-wide text-zinc-500">
-              Vehicle Registration Number (e.g. KL07AB1234)
+              Vehicle Registration Number (India &bull; No Spaces / Symbols)
             </label>
             <div className="relative">
               <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-400" />
               <input
+                ref={plateInputRef}
                 type="text"
+                name="vehicleRegistrationPlate"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="characters"
+                spellCheck={false}
+                inputMode="text"
+                enterKeyHint="next"
+                maxLength={11}
                 value={plateInput}
-                onChange={(e) => {
-                  setPlateInput(e.target.value.toUpperCase())
-                  if (selectedVehicle && e.target.value.toUpperCase() !== selectedVehicle.registration_number) {
+                onCompositionStart={() => {
+                  isComposingPlateRef.current = true
+                }}
+                onCompositionEnd={(e) => {
+                  isComposingPlateRef.current = false
+                  const cleaned = sanitizePlateInput(e.target.value)
+                  setPlateInput(cleaned)
+                  if (selectedVehicle && cleaned !== selectedVehicle.registration_number) {
                     setSelectedVehicle(null)
                   }
                 }}
-                placeholder="Type plate prefix like KL07 or KL05..."
-                className="w-full rounded-lg border border-zinc-300 py-2 pl-9 pr-3 text-sm font-bold uppercase tracking-wider text-zinc-950 focus:border-zinc-950 focus:ring-2 focus:ring-yellow-400/50 focus:outline-none"
+                onChange={handlePlateChange}
+                placeholder="e.g. KL07AB1234 or 23BH1234AB"
+                className={`w-full rounded-lg border py-2 pl-9 pr-3 text-sm font-bold uppercase tracking-wider text-zinc-950 focus:ring-2 focus:outline-none ${
+                  cleanPlate.length === 0
+                    ? 'border-zinc-300 focus:border-zinc-950 focus:ring-yellow-400/50'
+                    : plateCheck.valid
+                      ? 'border-emerald-500 bg-emerald-50/40 focus:border-emerald-600 focus:ring-emerald-200'
+                      : 'border-amber-400 focus:border-zinc-950 focus:ring-yellow-400/50'
+                }`}
               />
+            </div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+              {cleanPlate.length === 0 ? (
+                <span className="text-zinc-500">
+                  Only letters &amp; numbers allowed (e.g. KL07AB1234, DL1CAB1234, 23BH1234AB).
+                </span>
+              ) : plateCheck.valid ? (
+                <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  {plateCheck.formatLabel}: {plateCheck.normalized}
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 font-medium text-amber-700">
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                  {cleanPlate.length >= 6
+                    ? plateCheck.error
+                    : 'Keep typing valid Indian plate (State+RTO+Series+4 digits or YYBH####AA)'}
+                </span>
+              )}
             </div>
             {suggestions.length > 0 && (
               <div className="absolute z-20 mt-1 w-full rounded-lg border border-zinc-200 bg-white shadow-lg">
@@ -386,30 +511,6 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-zinc-600">Vehicle Size Class</label>
-              <select
-                value={vehicleClass}
-                onChange={(e) => setVehicleClass(e.target.value)}
-                className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm focus:border-zinc-950 focus:outline-none"
-              >
-                {VEHICLE_CLASSES.map((vc) => (
-                  <option key={vc.value} value={vc.value}>
-                    {vc.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-zinc-600">Make &amp; Model</label>
-              <input
-                type="text"
-                value={makeModel}
-                onChange={(e) => setMakeModel(e.target.value)}
-                placeholder="e.g. Hyundai Creta"
-                className="w-full rounded-lg border border-zinc-300 px-3 py-2 text-sm focus:border-zinc-950 focus:outline-none"
-              />
-            </div>
-            <div>
               <label className="mb-1 block text-xs font-medium text-zinc-600">Color</label>
               <input
                 type="text"
@@ -419,6 +520,13 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
                 className="w-full rounded-lg border border-zinc-300 px-3 py-2 text-sm focus:border-zinc-950 focus:outline-none"
               />
             </div>
+
+            <VehicleSelector
+              makeModel={makeModel}
+              vehicleClass={vehicleClass}
+              onChangeMakeModel={setMakeModel}
+              onChangeVehicleClass={setVehicleClass}
+            />
           </div>
         </section>
 
@@ -524,6 +632,78 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
             />
             Customer acknowledged intake condition &amp; valuables check
           </label>
+
+          {/* Before-Service Photos Upload */}
+          <div className="mt-4 rounded-xl border border-dashed border-zinc-300 bg-zinc-50 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="flex items-center gap-1.5 text-xs font-bold text-zinc-900">
+                  <Camera className="h-4 w-4 text-yellow-600" />
+                  Before-Service Photos (Optional)
+                </p>
+                <p className="text-[11px] text-zinc-500">
+                  Snap scratches or current paint condition before wash/detailing starts.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={beforePhotoLabel}
+                  onChange={(e) => setBeforePhotoLabel(e.target.value)}
+                  className="rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-800"
+                >
+                  <option value="Full Walkaround">Full Walkaround</option>
+                  <option value="Front & Bumper">Front &amp; Bumper</option>
+                  <option value="Rear & Boot">Rear &amp; Boot</option>
+                  <option value="Left Side">Left Side</option>
+                  <option value="Right Side">Right Side</option>
+                  <option value="Interior">Interior</option>
+                  <option value="Scratch / Dent Close-up">Scratch / Dent Close-up</option>
+                </select>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-zinc-950 px-3 py-1.5 text-xs font-bold text-yellow-400 hover:bg-zinc-800">
+                  <Camera className="h-3.5 w-3.5" />
+                  Add Before Photo(s)
+                  <input
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      handleBeforePhotosPicked(e.target.files)
+                      e.target.value = ''
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+
+            {beforePhotos.length > 0 && (
+              <div className="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-5">
+                {beforePhotos.map((p) => (
+                  <div
+                    key={p.id}
+                    className="group relative overflow-hidden rounded-lg border border-zinc-200 bg-white"
+                  >
+                    <img
+                      src={p.previewUrl}
+                      alt={p.panelLabel}
+                      className="h-20 w-full object-cover"
+                    />
+                    <span className="block truncate px-1.5 py-1 text-[10px] font-semibold text-zinc-700">
+                      {p.panelLabel}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => removeQueuedBeforePhoto(p.id)}
+                      className="absolute right-1 top-1 rounded-full bg-zinc-950/80 p-1 text-white hover:bg-rose-600"
+                      aria-label="Remove photo"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </section>
       </div>
 

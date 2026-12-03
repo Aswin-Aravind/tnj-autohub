@@ -48,6 +48,8 @@ class Command(BaseCommand):
                     Vehicle.VehicleClass.COMPACT_SUV: Decimal("650.00"),
                     Vehicle.VehicleClass.FULL_SUV: Decimal("750.00"),
                     Vehicle.VehicleClass.LUXURY: Decimal("950.00"),
+                    Vehicle.VehicleClass.BIKE: Decimal("200.00"),
+                    Vehicle.VehicleClass.SUPERBIKE: Decimal("350.00"),
                 },
             },
             {
@@ -66,6 +68,8 @@ class Command(BaseCommand):
                     Vehicle.VehicleClass.COMPACT_SUV: Decimal("1700.00"),
                     Vehicle.VehicleClass.FULL_SUV: Decimal("2000.00"),
                     Vehicle.VehicleClass.LUXURY: Decimal("2600.00"),
+                    Vehicle.VehicleClass.BIKE: Decimal("400.00"),
+                    Vehicle.VehicleClass.SUPERBIKE: Decimal("700.00"),
                 },
             },
             {
@@ -84,6 +88,8 @@ class Command(BaseCommand):
                     Vehicle.VehicleClass.COMPACT_SUV: Decimal("3000.00"),
                     Vehicle.VehicleClass.FULL_SUV: Decimal("3500.00"),
                     Vehicle.VehicleClass.LUXURY: Decimal("4200.00"),
+                    Vehicle.VehicleClass.BIKE: Decimal("900.00"),
+                    Vehicle.VehicleClass.SUPERBIKE: Decimal("1500.00"),
                 },
             },
             {
@@ -102,6 +108,8 @@ class Command(BaseCommand):
                     Vehicle.VehicleClass.COMPACT_SUV: Decimal("4800.00"),
                     Vehicle.VehicleClass.FULL_SUV: Decimal("5500.00"),
                     Vehicle.VehicleClass.LUXURY: Decimal("7000.00"),
+                    Vehicle.VehicleClass.BIKE: Decimal("1200.00"),
+                    Vehicle.VehicleClass.SUPERBIKE: Decimal("2200.00"),
                 },
             },
             {
@@ -120,6 +128,8 @@ class Command(BaseCommand):
                     Vehicle.VehicleClass.COMPACT_SUV: Decimal("19000.00"),
                     Vehicle.VehicleClass.FULL_SUV: Decimal("22000.00"),
                     Vehicle.VehicleClass.LUXURY: Decimal("28000.00"),
+                    Vehicle.VehicleClass.BIKE: Decimal("5500.00"),
+                    Vehicle.VehicleClass.SUPERBIKE: Decimal("9000.00"),
                 },
             },
             {
@@ -138,6 +148,8 @@ class Command(BaseCommand):
                     Vehicle.VehicleClass.COMPACT_SUV: Decimal("54000.00"),
                     Vehicle.VehicleClass.FULL_SUV: Decimal("62000.00"),
                     Vehicle.VehicleClass.LUXURY: Decimal("75000.00"),
+                    Vehicle.VehicleClass.BIKE: Decimal("12000.00"),
+                    Vehicle.VehicleClass.SUPERBIKE: Decimal("22000.00"),
                 },
             },
             {
@@ -156,6 +168,8 @@ class Command(BaseCommand):
                     Vehicle.VehicleClass.COMPACT_SUV: Decimal("500.00"),
                     Vehicle.VehicleClass.FULL_SUV: Decimal("600.00"),
                     Vehicle.VehicleClass.LUXURY: Decimal("800.00"),
+                    Vehicle.VehicleClass.BIKE: Decimal("250.00"),
+                    Vehicle.VehicleClass.SUPERBIKE: Decimal("450.00"),
                 },
             },
         ]

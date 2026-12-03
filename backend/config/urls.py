@@ -22,8 +22,15 @@ urlpatterns = [
     path("api/", include("hub.urls")),
 ]
 
-if settings.DEBUG:
-    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+media_prefix = settings.MEDIA_URL.lstrip("/")
+if media_prefix:
+    urlpatterns += [
+        re_path(
+            rf"^{media_prefix}(?P<path>.*)$",
+            serve,
+            {"document_root": str(settings.MEDIA_ROOT)},
+        )
+    ]
 
 # Serve built React frontend (single-URL mode for tunnels and free cloud hosting)
 dist_dir = Path(settings.FRONTEND_DIST_DIR)

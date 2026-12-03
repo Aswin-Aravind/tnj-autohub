@@ -1,7 +1,8 @@
 from datetime import datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from hub.dsa_engine import (
@@ -128,7 +129,7 @@ class PhaseTwoAPIFlowTests(TestCase):
         res = self.client.post(
             "/api/jobs/",
             {
-                "registration_number": "kl-05 cd 5678",
+                "registration_number": "KL05CD5678",
                 "owner_name": "Meera Joseph",
                 "whatsapp_number": "9895003344",
                 "vehicle_class": "HATCHBACK",
@@ -818,3 +819,163 @@ class AuthAndRoleAuthorizationTests(TestCase):
         )
         self.assertEqual(bibin_login.status_code, 200)
         self.assertEqual(bibin_login.json()["user"]["role"], "STAFF")
+
+    def test_strict_indian_plate_validation_and_before_after_photos(self):
+        staff_login = self.client.post(
+            "/api/auth/login/",
+            {"username": "staff", "password": "staff123"},
+            format="json",
+        ).json()
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {staff_login['access']}")
+        svc = ServiceItem.objects.first()
+
+        # Reject spaces, hyphens, commas, colons, invalid state codes, and 0000
+        for bad_plate in [
+            "KL 07 AB 1234",
+            "KL-07-AB-1234",
+            "KL07,AB:1234",
+            "XX07AB1234",
+            "KL00AB1234",
+            "KL07AB0000",
+            "KL07AB12",
+        ]:
+            bad_res = self.client.post(
+                "/api/jobs/",
+                {
+                    "registration_number": bad_plate,
+                    "owner_name": "Test Owner",
+                    "whatsapp_number": "9895001199",
+                    "vehicle_class": "HATCHBACK",
+                    "service_ids": [svc.id],
+                },
+                format="json",
+            )
+            self.assertEqual(
+                bad_res.status_code,
+                400,
+                f"Expected 400 for invalid plate '{bad_plate}'",
+            )
+
+        # Accept Standard State, Delhi single-digit RTO, and BH National plates
+        created_job_id = None
+        for good_plate in ["KL07PQ4321", "DL1CAB1234", "23BH1234AB"]:
+            good_res = self.client.post(
+                "/api/jobs/",
+                {
+                    "registration_number": good_plate,
+                    "owner_name": "Valid Owner",
+                    "whatsapp_number": "9895002299",
+                    "vehicle_class": "HATCHBACK",
+                    "service_ids": [svc.id],
+                },
+                format="json",
+            )
+            self.assertEqual(
+                good_res.status_code,
+                201,
+                f"Expected 201 for valid plate '{good_plate}', got {good_res.data}",
+            )
+            created_job_id = good_res.json()["id"]
+
+        # Upload BEFORE and AFTER photos and verify stage tagging + media serving + delete
+        img_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00"
+            b"\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        before_res = self.client.post(
+            f"/api/jobs/{created_job_id}/photos/",
+            {
+                "image": SimpleUploadedFile("before.png", img_bytes, content_type="image/png"),
+                "photo_stage": "BEFORE",
+                "panel_label": "Front & Bumper",
+                "notes": "Dust before wash",
+            },
+            format="multipart",
+        )
+        self.assertEqual(before_res.status_code, 201)
+        self.assertEqual(before_res.json()["photo_stage"], "BEFORE")
+
+        after_res = self.client.post(
+            f"/api/jobs/{created_job_id}/photos/",
+            {
+                "image": SimpleUploadedFile("after.png", img_bytes, content_type="image/png"),
+                "photo_stage": "AFTER",
+                "panel_label": "Front & Bumper",
+                "notes": "Gloss restored",
+            },
+            format="multipart",
+        )
+        self.assertEqual(after_res.status_code, 201)
+        self.assertEqual(after_res.json()["photo_stage"], "AFTER")
+
+        # Verify uploaded media URL is reachable even with DEBUG=False
+        image_url = before_res.json()["image"]
+        with override_settings(DEBUG=False):
+            media_res = self.client.get(image_url)
+            self.assertEqual(media_res.status_code, 200)
+            media_res.close()
+
+        # Clean up uploaded test files via delete endpoint
+        del1 = self.client.delete(
+            f"/api/jobs/{created_job_id}/photos/{before_res.json()['id']}/"
+        )
+        del2 = self.client.delete(
+            f"/api/jobs/{created_job_id}/photos/{after_res.json()['id']}/"
+        )
+        self.assertEqual(del1.status_code, 204)
+        self.assertEqual(del2.status_code, 204)
+
+    def test_vehicle_catalog_classification_and_bike_pricing(self):
+        staff_login = self.client.post(
+            "/api/auth/login/",
+            {"username": "staff", "password": "staff123"},
+            format="json",
+        ).json()
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {staff_login['access']}")
+
+        cat_res = self.client.get("/api/vehicles/catalog/")
+        self.assertEqual(cat_res.status_code, 200)
+        self.assertGreaterEqual(cat_res.json()["brand_count"], 50)
+
+        car_only = self.client.get("/api/vehicles/catalog/?type=CAR")
+        bike_only = self.client.get("/api/vehicles/catalog/?type=BIKE")
+        self.assertTrue(all(b["vehicle_type"] == "CAR" for b in car_only.json()["brands"]))
+        self.assertTrue(all(b["vehicle_type"] == "BIKE" for b in bike_only.json()["brands"]))
+
+        expected_classifications = [
+            ("Maruti Suzuki", "Swift", "HATCHBACK"),
+            ("Honda", "City", "SEDAN"),
+            ("Hyundai", "Creta", "COMPACT_SUV"),
+            ("Toyota", "Fortuner", "FULL_SUV"),
+            ("BMW", "X5", "LUXURY"),
+            ("Royal Enfield", "Classic 350", "BIKE"),
+            ("Ducati", "Panigale V4", "SUPERBIKE"),
+        ]
+        for brand, model, expected_cls in expected_classifications:
+            cls_res = self.client.get(
+                f"/api/vehicles/classify/?brand={brand}&model={model}&fetch_live=0"
+            )
+            self.assertEqual(cls_res.status_code, 200)
+            self.assertEqual(
+                cls_res.json()["vehicle_class"],
+                expected_cls,
+                f"Expected {expected_cls} for {brand} {model}",
+            )
+
+        # Verify manual override + Bike tiered pricing check-in works end-to-end
+        wash_svc = ServiceItem.objects.get(code="full-body-washing")
+        bike_job = self.client.post(
+            "/api/jobs/",
+            {
+                "registration_number": "KL07RE0350",
+                "owner_name": "Arjun Bike",
+                "whatsapp_number": "9895007788",
+                "vehicle_class": "BIKE",
+                "make_model": "Royal Enfield Classic 350",
+                "service_ids": [wash_svc.id],
+            },
+            format="json",
+        )
+        self.assertEqual(bike_job.status_code, 201)
+        self.assertEqual(Decimal(bike_job.json()["total_amount"]), Decimal("200.00"))

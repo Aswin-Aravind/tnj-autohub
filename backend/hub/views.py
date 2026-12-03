@@ -93,6 +93,7 @@ from .services import (
     transition_job_status,
     upsert_vehicle_in_trie,
 )
+from .vehicle_catalog import classify_vehicle, get_catalog_payload
 
 
 @extend_schema(responses={200: OpenApiTypes.OBJECT})
@@ -190,6 +191,38 @@ class VehicleViewSet(viewsets.ModelViewSet):
                 "vehicle": VehicleSerializer(vehicle).data,
                 "recent_jobs": JobCardSerializer(recent_jobs, many=True).data,
             }
+        )
+
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    @action(detail=False, methods=["get"], url_path="catalog")
+    def catalog(self, request):
+        vehicle_type = request.query_params.get("type", "ALL")
+        query = request.query_params.get("q", "")
+        brand = request.query_params.get("brand", "")
+        fetch_live = request.query_params.get("fetch_live", "0") == "1"
+        return Response(
+            get_catalog_payload(
+                vehicle_type=vehicle_type,
+                query=query,
+                brand=brand,
+                fetch_live=fetch_live,
+            )
+        )
+
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    @action(detail=False, methods=["get"], url_path="classify")
+    def classify(self, request):
+        brand = request.query_params.get("brand", "")
+        model = request.query_params.get("model", "")
+        make_model = request.query_params.get("make_model", "")
+        fetch_live = request.query_params.get("fetch_live", "1") != "0"
+        return Response(
+            classify_vehicle(
+                brand=brand,
+                model=model,
+                make_model=make_model,
+                fetch_live=fetch_live,
+            )
         )
 
 
@@ -347,6 +380,27 @@ class JobCardViewSet(viewsets.ReadOnlyModelViewSet):
         return Response(
             IntakePhotoSerializer(photo).data, status=status.HTTP_201_CREATED
         )
+
+    @action(
+        detail=True,
+        methods=["delete"],
+        url_path=r"photos/(?P<photo_id>\d+)",
+    )
+    def delete_photo(self, request, pk=None, photo_id=None):
+        job_card = self.get_object()
+        photo = job_card.photos.filter(id=photo_id).first()
+        if photo is None:
+            return Response(
+                {"detail": "Photo not found."}, status=status.HTTP_404_NOT_FOUND
+            )
+        if photo.image:
+            try:
+                photo.image.close()
+                photo.image.delete(save=False)
+            except OSError:
+                pass
+        photo.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class WhatsAppMessageLogViewSet(viewsets.ReadOnlyModelViewSet):

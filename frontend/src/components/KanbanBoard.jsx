@@ -5,8 +5,12 @@ import {
   Camera,
   CheckCircle2,
   CreditCard,
+  Plus,
   RefreshCw,
   ShieldAlert,
+  Trash2,
+  X,
+  ZoomIn,
 } from 'lucide-react'
 import apiClient from '../api/client'
 import LoadingSpinner from './LoadingSpinner'
@@ -44,6 +48,16 @@ export default function KanbanBoard({ refreshTrigger }) {
   const [upiPaid, setUpiPaid] = useState('0')
   const [cardPaid, setCardPaid] = useState('0')
   const [extraDiscount, setExtraDiscount] = useState('0')
+
+  // Before & After Photos Modal
+  const [photoJobId, setPhotoJobId] = useState(null)
+  const [photoLabel, setPhotoLabel] = useState('Full Walkaround')
+  const [photoNote, setPhotoNote] = useState('')
+  const [uploadingStage, setUploadingStage] = useState(null)
+  const [photoFeedback, setPhotoFeedback] = useState(null)
+  const [previewPhoto, setPreviewPhoto] = useState(null)
+
+  const photoJob = jobs.find((j) => j.id === photoJobId) || null
 
   const loadBoard = async () => {
     setLoading(true)
@@ -119,18 +133,53 @@ export default function KanbanBoard({ refreshTrigger }) {
     }
   }
 
-  const handlePhotoUpload = async (job, file) => {
-    if (!file) return
-    const form = new FormData()
-    form.append('image', file)
-    form.append('panel_label', 'Intake Walkaround')
-    try {
-      await apiClient.post(`/jobs/${job.id}/photos/`, form, {
-        headers: { 'Content-Type': 'multipart/form-data' },
+  const getPhotoSrc = (rawUrl) => {
+    if (!rawUrl) return ''
+    if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) return rawUrl
+    return rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`
+  }
+
+  const handlePhotoUpload = async (job, fileList, stage = 'BEFORE') => {
+    const files = Array.from(fileList || [])
+    if (!job || files.length === 0) return
+    setUploadingStage(stage)
+    setPhotoFeedback(null)
+    let uploaded = 0
+    for (const file of files) {
+      const form = new FormData()
+      form.append('image', file)
+      form.append('photo_stage', stage)
+      form.append('panel_label', photoLabel || 'Full Walkaround')
+      if (photoNote.trim()) form.append('notes', photoNote.trim())
+      try {
+        await apiClient.post(`/jobs/${job.id}/photos/`, form, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+        })
+        uploaded += 1
+      } catch {
+        setPhotoFeedback({ type: 'error', text: 'One or more photos failed to upload.' })
+      }
+    }
+    if (uploaded > 0) {
+      setPhotoNote('')
+      setPhotoFeedback({
+        type: 'success',
+        text: `Uploaded ${uploaded} ${stage === 'AFTER' ? 'After' : 'Before'} photo(s).`,
       })
       await loadBoard()
+    }
+    setUploadingStage(null)
+  }
+
+  const handleDeletePhoto = async (job, photoId) => {
+    if (!window.confirm('Delete this photo permanently?')) return
+    setPhotoFeedback(null)
+    try {
+      await apiClient.delete(`/jobs/${job.id}/photos/${photoId}/`)
+      if (previewPhoto?.id === photoId) setPreviewPhoto(null)
+      await loadBoard()
     } catch {
-      setError('Failed to upload intake photo.')
+      setPhotoFeedback({ type: 'error', text: 'Failed to delete photo.' })
     }
   }
 
@@ -344,16 +393,23 @@ export default function KanbanBoard({ refreshTrigger }) {
                           </button>
                         )}
 
-                        <label className="flex cursor-pointer items-center gap-1 rounded border border-slate-300 px-2 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPhotoJobId(job.id)
+                            setPhotoFeedback(null)
+                            setPreviewPhoto(null)
+                          }}
+                          title="View & upload Before / After photos"
+                          className={`flex items-center gap-1 rounded border px-2 py-1.5 text-[11px] font-semibold transition ${
+                            (job.photos?.length || 0) > 0
+                              ? 'border-zinc-900 bg-zinc-100 text-zinc-900 hover:bg-yellow-100'
+                              : 'border-slate-300 text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
                           <Camera className="h-3 w-3" />
                           <span>{job.photos?.length || 0}</span>
-                          <input
-                            type="file"
-                            accept="image/*"
-                            className="hidden"
-                            onChange={(e) => handlePhotoUpload(job, e.target.files?.[0])}
-                          />
-                        </label>
+                        </button>
                       </div>
                     </div>
                   ))
@@ -489,6 +545,218 @@ export default function KanbanBoard({ refreshTrigger }) {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Before & After Photos Modal */}
+      {photoJob && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/75 p-3 sm:p-4">
+          <div className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-950 px-5 py-3.5 text-white">
+              <div>
+                <h3 className="flex items-center gap-2 text-base font-bold">
+                  <Camera className="h-4 w-4 text-yellow-400" />
+                  Vehicle Photos &bull; {photoJob.vehicle_detail?.registration_number}
+                </h3>
+                <p className="text-xs text-zinc-400">
+                  {photoJob.job_number} &bull; {photoJob.vehicle_detail?.owner_name}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setPhotoJobId(null)
+                  setPreviewPhoto(null)
+                }}
+                className="rounded-lg p-1.5 text-zinc-300 hover:bg-zinc-800 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="space-y-4 overflow-y-auto p-4 sm:p-5">
+              {photoFeedback && (
+                <div
+                  className={`rounded-lg border px-3.5 py-2 text-xs font-semibold ${
+                    photoFeedback.type === 'success'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-rose-200 bg-rose-50 text-rose-800'
+                  }`}
+                >
+                  {photoFeedback.text}
+                </div>
+              )}
+
+              {/* Photo Details for Next Upload */}
+              <div className="grid gap-3 rounded-xl border border-zinc-200 bg-zinc-50 p-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold uppercase text-zinc-600">
+                    Vehicle Area / Angle
+                  </label>
+                  <select
+                    value={photoLabel}
+                    onChange={(e) => setPhotoLabel(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-900"
+                  >
+                    <option value="Full Walkaround">Full Walkaround</option>
+                    <option value="Front & Bumper">Front &amp; Bumper</option>
+                    <option value="Rear & Boot">Rear &amp; Boot</option>
+                    <option value="Left Side">Left Side</option>
+                    <option value="Right Side">Right Side</option>
+                    <option value="Interior">Interior</option>
+                    <option value="Scratch / Dent Close-up">Scratch / Dent Close-up</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold uppercase text-zinc-600">
+                    Optional Note
+                  </label>
+                  <input
+                    type="text"
+                    value={photoNote}
+                    onChange={(e) => setPhotoNote(e.target.value)}
+                    placeholder="e.g. Scuff on left door, swirl marks..."
+                    className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-xs text-zinc-900"
+                  />
+                </div>
+              </div>
+
+              {/* Before vs After Columns */}
+              <div className="grid gap-4 md:grid-cols-2">
+                {[
+                  {
+                    stage: 'BEFORE',
+                    title: 'Before Service',
+                    subtitle: 'Condition at check-in',
+                    badgeClass: 'bg-amber-100 text-amber-800',
+                    photos: (photoJob.photos || []).filter((p) => p.photo_stage !== 'AFTER'),
+                  },
+                  {
+                    stage: 'AFTER',
+                    title: 'After Service',
+                    subtitle: 'Finished wash / detailing look',
+                    badgeClass: 'bg-emerald-100 text-emerald-800',
+                    photos: (photoJob.photos || []).filter((p) => p.photo_stage === 'AFTER'),
+                  },
+                ].map((section) => (
+                  <div
+                    key={section.stage}
+                    className="flex flex-col rounded-xl border border-zinc-200 bg-white p-3.5"
+                  >
+                    <div className="mb-3 flex items-center justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <h4 className="text-sm font-bold text-zinc-950">{section.title}</h4>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${section.badgeClass}`}
+                          >
+                            {section.photos.length}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-zinc-500">{section.subtitle}</p>
+                      </div>
+                      <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-zinc-950 px-2.5 py-1.5 text-xs font-bold text-yellow-400 hover:bg-zinc-800">
+                        <Plus className="h-3.5 w-3.5" />
+                        {uploadingStage === section.stage ? 'Uploading...' : 'Upload'}
+                        <input
+                          type="file"
+                          accept="image/*"
+                          multiple
+                          disabled={uploadingStage !== null}
+                          className="hidden"
+                          onChange={(e) => {
+                            handlePhotoUpload(photoJob, e.target.files, section.stage)
+                            e.target.value = ''
+                          }}
+                        />
+                      </label>
+                    </div>
+
+                    {section.photos.length === 0 ? (
+                      <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-zinc-200 bg-zinc-50 p-6 text-center text-xs text-zinc-400">
+                        No {section.title.toLowerCase()} photos yet.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-2.5">
+                        {section.photos.map((p) => (
+                          <div
+                            key={p.id}
+                            className="group relative overflow-hidden rounded-lg border border-zinc-200 bg-zinc-50"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setPreviewPhoto(p)}
+                              className="relative block w-full text-left"
+                            >
+                              <img
+                                src={getPhotoSrc(p.image)}
+                                alt={p.panel_label}
+                                className="h-28 w-full object-cover transition group-hover:scale-105"
+                              />
+                              <span className="absolute bottom-1.5 right-1.5 rounded bg-zinc-950/75 p-1 text-white opacity-90">
+                                <ZoomIn className="h-3 w-3" />
+                              </span>
+                            </button>
+                            <div className="flex items-center justify-between gap-1 px-2 py-1.5">
+                              <div className="min-w-0">
+                                <p className="truncate text-[11px] font-bold text-zinc-900">
+                                  {p.panel_label}
+                                </p>
+                                {p.notes && (
+                                  <p className="truncate text-[10px] text-zinc-500">{p.notes}</p>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleDeletePhoto(photoJob, p.id)}
+                                className="shrink-0 rounded p-1 text-zinc-400 hover:bg-rose-50 hover:text-rose-600"
+                                title="Delete photo"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Full-Size Photo Lightbox */}
+      {previewPhoto && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/90 p-4"
+          onClick={() => setPreviewPhoto(null)}
+        >
+          <div
+            className="relative max-h-[90vh] max-w-4xl overflow-hidden rounded-xl bg-zinc-950 p-2"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setPreviewPhoto(null)}
+              className="absolute right-3 top-3 rounded-full bg-black/70 p-2 text-white hover:bg-black"
+            >
+              <X className="h-5 w-5" />
+            </button>
+            <img
+              src={getPhotoSrc(previewPhoto.image)}
+              alt={previewPhoto.panel_label}
+              className="max-h-[78vh] w-auto rounded-lg object-contain"
+            />
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-2 pb-1 text-xs text-zinc-200">
+              <span className="font-bold">
+                {previewPhoto.photo_stage === 'AFTER' ? 'After Service' : 'Before Service'} &bull;{' '}
+                {previewPhoto.panel_label}
+              </span>
+              {previewPhoto.notes && <span className="text-zinc-400">{previewPhoto.notes}</span>}
+            </div>
+          </div>
         </div>
       )}
     </div>
