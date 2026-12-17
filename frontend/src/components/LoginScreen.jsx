@@ -111,26 +111,36 @@ export default function LoginScreen({ onLoggedIn }) {
           <p className="mb-2.5 text-center text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
             Quick Demo Accounts
           </p>
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-3 gap-2">
             <button
               type="button"
               disabled={loading}
               onClick={() => performLogin('staff', 'staff123')}
-              className="flex flex-col items-center gap-1 rounded-xl border border-zinc-700 bg-zinc-950 p-3 text-center transition hover:border-yellow-400"
+              className="flex flex-col items-center gap-1 rounded-xl border border-zinc-700 bg-zinc-950 p-2.5 text-center transition hover:border-yellow-400"
             >
               <UserCheck className="h-4 w-4 text-zinc-300" />
-              <span className="text-xs font-bold text-white">Staff Mode</span>
-              <span className="text-[10px] text-zinc-400">staff / staff123</span>
+              <span className="text-[11px] font-bold text-white">Staff</span>
+              <span className="text-[9px] text-zinc-400">staff / staff123</span>
+            </button>
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => performLogin('franchise', 'branch123')}
+              className="flex flex-col items-center gap-1 rounded-xl border border-zinc-700 bg-zinc-950 p-2.5 text-center transition hover:border-yellow-400"
+            >
+              <Shield className="h-4 w-4 text-emerald-400" />
+              <span className="text-[11px] font-bold text-emerald-400">Franchise</span>
+              <span className="text-[9px] text-zinc-400">franchise / branch123</span>
             </button>
             <button
               type="button"
               disabled={loading}
               onClick={() => performLogin('owner', 'owner123')}
-              className="flex flex-col items-center gap-1 rounded-xl border border-yellow-400/50 bg-zinc-950 p-3 text-center transition hover:border-yellow-400"
+              className="flex flex-col items-center gap-1 rounded-xl border border-yellow-400/50 bg-zinc-950 p-2.5 text-center transition hover:border-yellow-400"
             >
               <Shield className="h-4 w-4 text-yellow-400" />
-              <span className="text-xs font-bold text-yellow-400">Owner Mode</span>
-              <span className="text-[10px] text-zinc-400">owner / owner123</span>
+              <span className="text-[11px] font-bold text-yellow-400">Super Admin</span>
+              <span className="text-[9px] text-zinc-400">owner / owner123</span>
             </button>
           </div>
         </div>

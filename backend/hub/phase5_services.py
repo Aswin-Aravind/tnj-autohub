@@ -17,6 +17,7 @@ from django.db.models import Q, Sum
 from django.utils import timezone
 
 from .models import (
+    Branch,
     CashbookTransaction,
     Enquiry,
     Estimate,
@@ -52,6 +53,7 @@ def create_estimate(
     discount_amount: Decimal = Decimal("0.00"),
     notes: str = "",
     valid_until=None,
+    branch: Branch | None = None,
 ) -> Estimate:
     if not service_ids:
         raise ValidationError("Select at least one service for the estimate.")
@@ -75,6 +77,7 @@ def create_estimate(
     total = max(Decimal("0.00"), subtotal - discount)
 
     return Estimate.objects.create(
+        branch=branch or Branch.objects.filter(is_headquarters=True).first(),
         estimate_number=_generate_estimate_number(),
         registration_number=registration_number.upper().replace(" ", "").replace("-", ""),
         owner_name=owner_name,
@@ -122,6 +125,7 @@ def convert_estimate_to_job(
         intake_notes=est.notes,
         advance_paid=advance_paid,
         extra_discount=est.discount_amount,
+        branch_id=est.branch_id,
     )
     est.registration_number = job.vehicle.registration_number
     est.status = Estimate.Status.CONVERTED
@@ -130,8 +134,16 @@ def convert_estimate_to_job(
     return job
 
 
-def get_cashbook_summary() -> dict:
-    active_jobs = JobCard.objects.exclude(status=JobCard.Status.CANCELLED)
+def _scope_branch_q(qs, branch: Branch | None):
+    if branch is None:
+        return qs
+    if branch.is_headquarters:
+        return qs.filter(Q(branch=branch) | Q(branch__isnull=True))
+    return qs.filter(branch=branch)
+
+
+def get_cashbook_summary(branch: Branch | None = None) -> dict:
+    active_jobs = _scope_branch_q(JobCard.objects.exclude(status=JobCard.Status.CANCELLED), branch)
     job_agg = active_jobs.aggregate(
         cash=Sum("cash_paid"),
         upi=Sum("upi_paid"),
@@ -143,8 +155,10 @@ def get_cashbook_summary() -> dict:
     job_card = job_agg["card"] or Decimal("0.00")
     total_job_income = job_cash + job_upi + job_card
 
+    scoped_tx = _scope_branch_q(CashbookTransaction.objects.all(), branch)
+
     def _sum_tx(tx_type: str, method: str) -> Decimal:
-        val = CashbookTransaction.objects.filter(
+        val = scoped_tx.filter(
             tx_type=tx_type, payment_method=method
         ).aggregate(total=Sum("amount"))["total"]
         return val or Decimal("0.00")
@@ -180,9 +194,16 @@ def get_cashbook_summary() -> dict:
     }
 
 
-def get_home_dashboard_summary() -> dict:
+def get_home_dashboard_summary(branch: Branch | None = None) -> dict:
+    from .models import ConsumableItem
+
     today = timezone.localdate()
-    non_cancelled = JobCard.objects.exclude(status=JobCard.Status.CANCELLED)
+    non_cancelled = _scope_branch_q(
+        JobCard.objects.exclude(status=JobCard.Status.CANCELLED), branch
+    )
+    scoped_enquiries = _scope_branch_q(Enquiry.objects.all(), branch)
+    scoped_pickups = _scope_branch_q(PickupDropRequest.objects.all(), branch)
+    scoped_stock = _scope_branch_q(ConsumableItem.objects.all(), branch)
 
     today_jobs = non_cancelled.filter(checked_in_at__date=today).count()
     active_jobs = non_cancelled.exclude(status=JobCard.Status.DELIVERED).count()
@@ -193,13 +214,16 @@ def get_home_dashboard_summary() -> dict:
     pending_bills = non_cancelled.exclude(
         payment_status=JobCard.PaymentStatus.PAID
     ).count()
-    open_enquiries = Enquiry.objects.filter(
+    open_enquiries = scoped_enquiries.filter(
         status__in=[Enquiry.Status.NEW, Enquiry.Status.CONTACTED]
     ).count()
-    pending_pickups = PickupDropRequest.objects.filter(
+    pending_pickups = scoped_pickups.filter(
         status__in=[PickupDropRequest.Status.SCHEDULED, PickupDropRequest.Status.IN_TRANSIT]
     ).count()
-    active_warranties = WarrantyRecord.objects.filter(valid_until__gte=today).count()
+    active_warranties = WarrantyRecord.objects.filter(
+        valid_until__gte=today, job_card__in=non_cancelled
+    ).count()
+    low_stock_count = sum(1 for item in scoped_stock if item.is_low_stock)
 
     return {
         "today_jobs": today_jobs,
@@ -210,6 +234,7 @@ def get_home_dashboard_summary() -> dict:
         "open_enquiries": open_enquiries,
         "pending_pickups": pending_pickups,
         "active_warranties": active_warranties,
+        "low_stock_items": low_stock_count,
         "total_vehicles": Vehicle.objects.count(),
     }
 

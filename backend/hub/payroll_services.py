@@ -21,16 +21,20 @@ from django.utils import timezone
 
 from .models import (
     AttendanceRecord,
+    Branch,
     ConsumableItem,
     ConsumableUsage,
     DamageIncident,
     Employee,
     JobCard,
+    JobCardActivityLog,
     JobCardService,
     PayrollRecord,
     SalaryAdvance,
+    StockMovementLog,
     WhatsAppMessageLog,
 )
+from .push_services import actor_label, dispatch_push_notification, log_job_activity
 from .services import _log_whatsapp, get_shop_settings
 
 
@@ -45,6 +49,7 @@ def generate_monthly_payroll(
     year: int,
     month: int,
     working_days_in_month: int = 26,
+    branch: Branch | None = None,
 ) -> List[PayrollRecord]:
     """
     Calculate (or refresh unpaid) PayrollRecords for all active employees for (year, month).
@@ -60,6 +65,11 @@ def generate_monthly_payroll(
 
     records: List[PayrollRecord] = []
     employees = Employee.objects.filter(is_active=True).order_by("name")
+    if branch is not None:
+        if branch.is_headquarters:
+            employees = employees.filter(Q(branch=branch) | Q(branch__isnull=True))
+        else:
+            employees = employees.filter(branch=branch)
 
     for emp in employees:
         existing_paid = PayrollRecord.objects.filter(
@@ -154,6 +164,7 @@ def generate_monthly_payroll(
             employee=emp,
             month=month_start,
             defaults={
+                "branch": emp.branch or branch,
                 "working_days_in_month": working_days_in_month,
                 "days_worked": days_worked,
                 "paid_leaves_taken": paid_leave_cnt,
@@ -247,14 +258,38 @@ def mark_payroll_paid(payroll_id: int) -> PayrollRecord:
     return payroll
 
 
+def _notify_if_low_stock(item: ConsumableItem, actor=None) -> None:
+    if item.is_low_stock:
+        dispatch_push_notification(
+            title=f"Low Stock Alert: {item.name}",
+            body=(
+                f"Only {item.current_stock} {item.unit} left "
+                f"(alert threshold {item.reorder_threshold} {item.unit}) — Updated by {actor_label(actor)}"
+            ),
+            event_type="LOW_STOCK",
+            url="/",
+            is_alert_or_billing=True,
+        )
+
+
 @transaction.atomic
 def log_consumable_usage(
-    *, consumable_id: int, job_card_id: int, quantity_used: Decimal
+    *,
+    consumable_id: int,
+    job_card_id: int,
+    quantity_used: Decimal,
+    notes: str = "",
+    user=None,
 ) -> ConsumableUsage:
     if quantity_used <= Decimal("0.00"):
         raise ValidationError("quantity_used must be greater than zero.")
 
     item = ConsumableItem.objects.select_for_update().get(pk=consumable_id)
+    if item.item_type == ConsumableItem.ItemType.UTENSIL_TOOL:
+        raise ValidationError(
+            "Tools & Utensils cannot be deducted as job consumables. Use Damaged / Worn Out with a reason instead."
+        )
+
     job_card = JobCard.objects.get(pk=job_card_id)
 
     if item.current_stock < quantity_used:
@@ -266,17 +301,172 @@ def log_consumable_usage(
     item.current_stock = (item.current_stock - quantity_used).quantize(Decimal("0.01"))
     item.save(update_fields=["current_stock", "updated_at"])
 
-    return ConsumableUsage.objects.create(
-        consumable=item, job_card=job_card, quantity_used=quantity_used
+    actor = user if (user and getattr(user, "is_authenticated", False)) else None
+    usage = ConsumableUsage.objects.create(
+        consumable=item,
+        job_card=job_card,
+        quantity_used=quantity_used,
+        notes=notes[:255],
+        performed_by=actor,
     )
+    StockMovementLog.objects.create(
+        item=item,
+        change_type=StockMovementLog.ChangeType.USED,
+        quantity_change=-quantity_used.quantize(Decimal("0.01")),
+        balance_after=item.current_stock,
+        job_card=job_card,
+        reason=notes.strip() or f"Used on {job_card.job_number} ({job_card.vehicle.registration_number})",
+        performed_by=actor,
+    )
+    log_job_activity(
+        job_card=job_card,
+        action=JobCardActivityLog.Action.STOCK_USED,
+        summary=f"Used {quantity_used} {item.unit} of {item.name}",
+        user=actor,
+    )
+    _notify_if_low_stock(item, actor=actor)
+    return usage
 
 
 @transaction.atomic
-def restock_consumable(*, consumable_id: int, quantity_added: Decimal) -> ConsumableItem:
+def open_new_chemical_can(
+    *,
+    consumable_id: int,
+    job_card_id: int | None = None,
+    reason: str = "Opened new can / bottle",
+    user=None,
+) -> StockMovementLog:
+    item = ConsumableItem.objects.select_for_update().get(pk=consumable_id)
+    if item.item_type != ConsumableItem.ItemType.CHEMICAL_BULK:
+        raise ValidationError("'Opened New Can' is only for Bulk Chemical / Liquid items.")
+
+    deduct_qty = item.can_size if item.can_size > Decimal("0.00") else Decimal("1.00")
+    if item.current_stock < deduct_qty:
+        raise ValidationError(
+            f"Not enough stock in {item.name} to open a {deduct_qty} {item.unit} can "
+            f"(available: {item.current_stock} {item.unit})."
+        )
+
+    item.current_stock = (item.current_stock - deduct_qty).quantize(Decimal("0.01"))
+    item.save(update_fields=["current_stock", "updated_at"])
+
+    job_card = JobCard.objects.filter(pk=job_card_id).first() if job_card_id else None
+    actor = user if (user and getattr(user, "is_authenticated", False)) else None
+    if job_card:
+        ConsumableUsage.objects.create(
+            consumable=item,
+            job_card=job_card,
+            quantity_used=deduct_qty,
+            notes=reason[:255],
+            performed_by=actor,
+        )
+        log_job_activity(
+            job_card=job_card,
+            action=JobCardActivityLog.Action.STOCK_USED,
+            summary=f"Opened new can: {deduct_qty} {item.unit} of {item.name}",
+            user=actor,
+        )
+
+    log = StockMovementLog.objects.create(
+        item=item,
+        change_type=StockMovementLog.ChangeType.USED,
+        quantity_change=-deduct_qty.quantize(Decimal("0.01")),
+        balance_after=item.current_stock,
+        job_card=job_card,
+        reason=reason.strip() or "Opened new can",
+        performed_by=actor,
+    )
+    _notify_if_low_stock(item, actor=actor)
+    return log
+
+
+@transaction.atomic
+def report_damaged_utensil(
+    *,
+    consumable_id: int,
+    quantity_damaged: Decimal,
+    reason: str,
+    user=None,
+) -> StockMovementLog:
+    if quantity_damaged <= Decimal("0.00"):
+        raise ValidationError("Damaged quantity must be greater than zero.")
+    if not reason or not reason.strip():
+        raise ValidationError("A short reason is mandatory when marking tools damaged or worn out.")
+
+    item = ConsumableItem.objects.select_for_update().get(pk=consumable_id)
+    if item.current_stock < quantity_damaged:
+        raise ValidationError(
+            f"Cannot deduct {quantity_damaged} {item.unit}; only {item.current_stock} {item.unit} in active count."
+        )
+
+    item.current_stock = (item.current_stock - quantity_damaged).quantize(Decimal("0.01"))
+    item.save(update_fields=["current_stock", "updated_at"])
+
+    actor = user if (user and getattr(user, "is_authenticated", False)) else None
+    log = StockMovementLog.objects.create(
+        item=item,
+        change_type=StockMovementLog.ChangeType.DAMAGED,
+        quantity_change=-quantity_damaged.quantize(Decimal("0.01")),
+        balance_after=item.current_stock,
+        reason=reason.strip(),
+        performed_by=actor,
+    )
+    _notify_if_low_stock(item, actor=actor)
+    return log
+
+
+@transaction.atomic
+def restock_consumable(
+    *,
+    consumable_id: int,
+    quantity_added: Decimal,
+    reason: str = "Restocked by Super Admin",
+    user=None,
+) -> ConsumableItem:
     if quantity_added <= Decimal("0.00"):
         raise ValidationError("quantity_added must be greater than zero.")
     item = ConsumableItem.objects.select_for_update().get(pk=consumable_id)
     item.current_stock = (item.current_stock + quantity_added).quantize(Decimal("0.01"))
     item.save(update_fields=["current_stock", "updated_at"])
+
+    actor = user if (user and getattr(user, "is_authenticated", False)) else None
+    StockMovementLog.objects.create(
+        item=item,
+        change_type=StockMovementLog.ChangeType.IN,
+        quantity_change=quantity_added.quantize(Decimal("0.01")),
+        balance_after=item.current_stock,
+        reason=reason.strip() or "Restocked",
+        performed_by=actor,
+    )
+    return item
+
+
+@transaction.atomic
+def adjust_consumable_stock(
+    *,
+    consumable_id: int,
+    new_quantity: Decimal,
+    reason: str,
+    user=None,
+) -> ConsumableItem:
+    if new_quantity < Decimal("0.00"):
+        raise ValidationError("Stock count cannot be negative.")
+    if not reason or not reason.strip():
+        raise ValidationError("Reason is required for manual stock adjustment.")
+    item = ConsumableItem.objects.select_for_update().get(pk=consumable_id)
+    delta = (new_quantity - item.current_stock).quantize(Decimal("0.01"))
+    item.current_stock = new_quantity.quantize(Decimal("0.01"))
+    item.save(update_fields=["current_stock", "updated_at"])
+
+    actor = user if (user and getattr(user, "is_authenticated", False)) else None
+    StockMovementLog.objects.create(
+        item=item,
+        change_type=StockMovementLog.ChangeType.ADJUSTED,
+        quantity_change=delta,
+        balance_after=item.current_stock,
+        reason=reason.strip(),
+        performed_by=actor,
+    )
+    _notify_if_low_stock(item, actor=actor)
     return item
 

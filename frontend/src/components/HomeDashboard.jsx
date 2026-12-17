@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
+  AlertTriangle,
   Award,
   BookOpen,
   Car,
@@ -281,6 +282,23 @@ export default function HomeDashboard({ onNavigate, isOwner }) {
           </div>
         ) : null}
       </section>
+
+      {/* Low-Stock Alert Banner */}
+      {isOwner && pulse?.low_stock_items > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-900">
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-rose-600" />
+            Low-Stock Alert: {pulse.low_stock_items} chemical or tool item(s) at or below reorder threshold.
+          </span>
+          <button
+            type="button"
+            onClick={() => onNavigate('inventory')}
+            className="rounded-lg bg-rose-700 px-3 py-1 text-xs font-bold text-white"
+          >
+            Open Stock
+          </button>
+        </div>
+      )}
 
       {/* Staff Guide Banner */}
       <div className="flex flex-col justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950 p-4 text-white sm:flex-row sm:items-center">

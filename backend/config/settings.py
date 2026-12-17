@@ -176,3 +176,14 @@ CSRF_TRUSTED_ORIGINS = [
 WHATSAPP_MODE = os.getenv("WHATSAPP_MODE", "SIMULATED")
 WHATSAPP_PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
 WHATSAPP_ACCESS_TOKEN = os.getenv("WHATSAPP_ACCESS_TOKEN", "")
+
+# Module 2: Attendance GPS Geofence (defaults to Ayamkudy, Kerala)
+GARAGE_LAT = float(os.getenv("GARAGE_LAT", "9.671700"))
+GARAGE_LNG = float(os.getenv("GARAGE_LNG", "76.533800"))
+GARAGE_RADIUS_METERS = float(os.getenv("GARAGE_RADIUS_METERS", "150"))
+GARAGE_STRICT_GPS = os.getenv("GARAGE_STRICT_GPS", "False").lower() == "true"
+
+# Module 3: Browser Web Push (VAPID)
+VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "")
+VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "")
+VAPID_ADMIN_EMAIL = os.getenv("VAPID_ADMIN_EMAIL", "mailto:owner@tnjautohub.local")

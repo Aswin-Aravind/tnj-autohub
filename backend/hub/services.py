@@ -28,8 +28,10 @@ from .dsa_engine import (
 )
 from .models import (
     Bay,
+    Branch,
     Employee,
     JobCard,
+    JobCardActivityLog,
     JobCardService,
     ServiceItem,
     ServicePrice,
@@ -38,6 +40,7 @@ from .models import (
     WarrantyRecord,
     WhatsAppMessageLog,
 )
+from .push_services import actor_label, dispatch_push_notification, log_job_activity
 
 
 def get_shop_settings() -> ShopSettings:
@@ -191,6 +194,8 @@ def create_job_card_checkin(
     belongings_acknowledged: bool = False,
     advance_paid: Decimal = Decimal("0.00"),
     extra_discount: Decimal = Decimal("0.00"),
+    branch_id: Optional[int] = None,
+    actor=None,
 ) -> JobCard:
     if not service_ids:
         raise ValidationError("Select at least one service to create a Job Card.")
@@ -313,7 +318,14 @@ def create_job_card_checkin(
     else:
         payment_status = JobCard.PaymentStatus.PENDING
 
+    branch = (
+        Branch.objects.filter(id=branch_id, is_active=True).first()
+        if branch_id
+        else (bay.branch if bay and bay.branch else Branch.objects.filter(is_headquarters=True).first())
+    )
+
     job_card = JobCard.objects.create(
+        branch=branch,
         job_number=_generate_job_number(),
         vehicle=vehicle,
         bay=bay,
@@ -342,6 +354,23 @@ def create_job_card_checkin(
         bay.save(update_fields=["busy_until"])
 
     upsert_vehicle_in_trie(vehicle)
+
+    by_name = actor_label(actor)
+    svc_names = ", ".join(s.name for s in services[:3])
+    log_job_activity(
+        job_card=job_card,
+        action=JobCardActivityLog.Action.CHECKED_IN,
+        to_status=JobCard.Status.CHECKED_IN,
+        summary=f"Checked in by {by_name} ({svc_names})",
+        user=actor,
+    )
+    dispatch_push_notification(
+        title=f"New Job Card: {vehicle.registration_number}",
+        body=f"Checked in by {by_name} — {svc_names}",
+        event_type="JOB_CREATED",
+        url="/",
+        is_alert_or_billing=True,
+    )
     return job_card
 
 
@@ -402,10 +431,12 @@ def transition_job_status(
     qc_inspector_id: Optional[int] = None,
     bay_id: Optional[int] = None,
     assigned_employee_id: Optional[int] = None,
+    actor=None,
 ) -> JobCard:
     job_card = JobCard.objects.select_for_update().get(pk=job_card.pk)
     vehicle = Vehicle.objects.select_for_update().get(pk=job_card.vehicle_id)
     now = timezone.now()
+    prev_status = job_card.status
 
     if target_status != job_card.status:
         allowed = ALLOWED_KANBAN_TRANSITIONS.get(job_card.status, set())
@@ -465,12 +496,48 @@ def transition_job_status(
     job_card.status = target_status
     job_card.save()
     upsert_vehicle_in_trie(vehicle)
+
+    by_name = actor_label(actor)
+    stage_display = job_card.get_status_display()
+    log_job_activity(
+        job_card=job_card,
+        action=JobCardActivityLog.Action.STATUS_CHANGED,
+        from_status=prev_status,
+        to_status=target_status,
+        summary=f"Moved {prev_status} -> {stage_display} by {by_name}",
+        user=actor,
+    )
+    if target_status in {JobCard.Status.READY, JobCard.Status.DELIVERED}:
+        title = (
+            f"Ready for Pickup: {vehicle.registration_number}"
+            if target_status == JobCard.Status.READY
+            else f"Vehicle Delivered: {vehicle.registration_number}"
+        )
+        dispatch_push_notification(
+            title=title,
+            body=f"{vehicle.registration_number} moved to {stage_display} — Updated by {by_name}",
+            event_type="JOB_READY_DELIVERED",
+            url="/",
+            is_alert_or_billing=True,
+        )
+    else:
+        dispatch_push_notification(
+            title=f"Stage Update: {vehicle.registration_number}",
+            body=f"{vehicle.registration_number} moved to {stage_display} — Updated by {by_name}",
+            event_type="JOB_STAGE_CHANGED",
+            url="/",
+            is_alert_or_billing=False,
+        )
+
     return job_card
 
 
 @transaction.atomic
-def advance_detailing_stage(job_card: JobCard, target_stage: str) -> JobCard:
+def advance_detailing_stage(
+    job_card: JobCard, target_stage: str, actor=None
+) -> JobCard:
     job_card = JobCard.objects.select_for_update().get(pk=job_card.pk)
+    prev_stage = job_card.current_detailing_stage
     if not DetailingStageDAG.can_transition(job_card.current_detailing_stage, target_stage):
         valid = DetailingStageDAG.valid_next_stages(job_card.current_detailing_stage)
         raise ValidationError(
@@ -479,6 +546,24 @@ def advance_detailing_stage(job_card: JobCard, target_stage: str) -> JobCard:
         )
     job_card.current_detailing_stage = target_stage
     job_card.save(update_fields=["current_detailing_stage"])
+
+    by_name = actor_label(actor)
+    stage_label = DetailingStageDAG.LABELS.get(target_stage, target_stage)
+    log_job_activity(
+        job_card=job_card,
+        action=JobCardActivityLog.Action.DETAILING_STAGE,
+        from_status=prev_stage,
+        to_status=target_stage,
+        summary=f"Detailing stage -> {stage_label} by {by_name}",
+        user=actor,
+    )
+    dispatch_push_notification(
+        title=f"Detailing Progress: {job_card.vehicle.registration_number}",
+        body=f"{job_card.vehicle.registration_number} moved to {stage_label} — Updated by {by_name}",
+        event_type="DETAILING_STAGE",
+        url="/",
+        is_alert_or_billing=False,
+    )
     return job_card
 
 
@@ -490,6 +575,7 @@ def settle_job_payment(
     upi_paid: Decimal = Decimal("0.00"),
     card_paid: Decimal = Decimal("0.00"),
     extra_discount: Optional[Decimal] = None,
+    actor=None,
 ) -> JobCard:
     job_card = JobCard.objects.select_for_update().get(pk=job_card.pk)
     vehicle = Vehicle.objects.select_for_update().get(pk=job_card.vehicle_id)
@@ -565,5 +651,21 @@ def settle_job_payment(
             )
 
     upsert_vehicle_in_trie(vehicle)
+    by_name = actor_label(actor)
+    log_job_activity(
+        job_card=job_card,
+        action=JobCardActivityLog.Action.PAYMENT_SETTLED,
+        to_status=job_card.payment_status,
+        summary=f"Payment settled ({job_card.payment_status}) Rs.{job_card.total_amount} by {by_name}",
+        user=actor,
+    )
+    if job_card.payment_status == JobCard.PaymentStatus.PAID:
+        dispatch_push_notification(
+            title=f"Invoice Paid: {vehicle.registration_number}",
+            body=f"Rs.{job_card.total_amount} collected — Updated by {by_name}",
+            event_type="PAYMENT_PAID",
+            url="/",
+            is_alert_or_billing=True,
+        )
     return job_card
 

@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react'
 import {
+  Archive,
   ArrowRight,
   Award,
   Camera,
   CheckCircle2,
   CreditCard,
+  History,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -32,7 +34,7 @@ const COLUMNS = [
   { id: 'DELIVERED', title: 'Delivered', next: null, nextLabel: null },
 ]
 
-export default function KanbanBoard({ refreshTrigger }) {
+export default function KanbanBoard({ refreshTrigger, isOwner = false }) {
   const [jobs, setJobs] = useState([])
   const [employees, setEmployees] = useState([])
   const [loading, setLoading] = useState(true)
@@ -56,8 +58,10 @@ export default function KanbanBoard({ refreshTrigger }) {
   const [uploadingStage, setUploadingStage] = useState(null)
   const [photoFeedback, setPhotoFeedback] = useState(null)
   const [previewPhoto, setPreviewPhoto] = useState(null)
+  const [activityJobId, setActivityJobId] = useState(null)
 
   const photoJob = jobs.find((j) => j.id === photoJobId) || null
+  const activityJob = jobs.find((j) => j.id === activityJobId) || null
 
   const loadBoard = async () => {
     setLoading(true)
@@ -172,14 +176,25 @@ export default function KanbanBoard({ refreshTrigger }) {
   }
 
   const handleDeletePhoto = async (job, photoId) => {
-    if (!window.confirm('Delete this photo permanently?')) return
+    if (!window.confirm('Remove this photo from view? (Super Admins can retrieve soft-deleted photos.)')) return
     setPhotoFeedback(null)
     try {
       await apiClient.delete(`/jobs/${job.id}/photos/${photoId}/`)
       if (previewPhoto?.id === photoId) setPreviewPhoto(null)
       await loadBoard()
     } catch {
-      setPhotoFeedback({ type: 'error', text: 'Failed to delete photo.' })
+      setPhotoFeedback({ type: 'error', text: 'Failed to remove photo.' })
+    }
+  }
+
+  const handleSoftDeleteJob = async (job) => {
+    if (!window.confirm(`Archive Job Card ${job.job_number}? (Only Super Admins can restore soft-deleted bills.)`)) return
+    setError(null)
+    try {
+      await apiClient.delete(`/jobs/${job.id}/`)
+      await loadBoard()
+    } catch {
+      setError('Could not archive job card.')
     }
   }
 
@@ -410,6 +425,26 @@ export default function KanbanBoard({ refreshTrigger }) {
                           <Camera className="h-3 w-3" />
                           <span>{job.photos?.length || 0}</span>
                         </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setActivityJobId(job.id)}
+                          title="View Job Card Activity Timeline"
+                          className="flex items-center gap-1 rounded border border-slate-300 px-2 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                        >
+                          <History className="h-3 w-3" />
+                        </button>
+
+                        {isOwner && (
+                          <button
+                            type="button"
+                            onClick={() => handleSoftDeleteJob(job)}
+                            title="Archive / Soft-Delete Job Card"
+                            className="flex items-center rounded border border-slate-300 px-1.5 py-1.5 text-slate-400 hover:border-rose-300 hover:text-rose-600"
+                          >
+                            <Archive className="h-3 w-3" />
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))
@@ -755,6 +790,65 @@ export default function KanbanBoard({ refreshTrigger }) {
                 {previewPhoto.panel_label}
               </span>
               {previewPhoto.notes && <span className="text-zinc-400">{previewPhoto.notes}</span>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Permanent Job Card Activity Timeline Modal */}
+      {activityJob && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/75 p-4"
+          onClick={() => setActivityJobId(null)}
+        >
+          <div
+            className="max-h-[85vh] w-full max-w-lg overflow-hidden rounded-2xl bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-zinc-200 bg-zinc-950 px-5 py-3.5 text-white">
+              <div>
+                <h3 className="flex items-center gap-2 text-base font-bold">
+                  <History className="h-4 w-4 text-yellow-400" />
+                  Activity Timeline &bull; {activityJob.vehicle_detail?.registration_number}
+                </h3>
+                <p className="text-xs text-zinc-400">
+                  {activityJob.job_number} &bull; Permanent audit record
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActivityJobId(null)}
+                className="rounded-lg p-1 text-zinc-300 hover:bg-zinc-800 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="max-h-[65vh] space-y-2.5 overflow-y-auto p-5">
+              {(activityJob.activity_logs || []).length === 0 ? (
+                <p className="py-6 text-center text-sm text-zinc-400">
+                  No activity events recorded yet for this job card.
+                </p>
+              ) : (
+                activityJob.activity_logs.map((log) => (
+                  <div
+                    key={log.id}
+                    className="rounded-xl border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-zinc-950">{log.summary}</span>
+                      <span className="shrink-0 rounded bg-zinc-950 px-2 py-0.5 text-[10px] font-bold text-yellow-400">
+                        {log.action.replace('_', ' ')}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      By {log.performed_by_name} &bull;{' '}
+                      {new Date(log.created_at).toLocaleString('en-IN', {
+                        timeZone: 'Asia/Kolkata',
+                      })}
+                    </p>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>

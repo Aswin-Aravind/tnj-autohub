@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
   BarChart3,
+  Bell,
   BookOpen,
   Car,
   CheckCircle2,
   ChevronDown,
   ClipboardList,
   FileText,
+  FolderSearch,
   Home,
   LayoutGrid,
   LogOut,
@@ -16,6 +18,7 @@ import {
   Package,
   Receipt,
   Shield,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react'
@@ -32,6 +35,8 @@ import EnquiriesPanel from './components/EnquiriesPanel'
 import WhatsAppFeed from './components/WhatsAppFeed'
 import AnalyticsPanel from './components/AnalyticsPanel'
 import StaffGuidePanel from './components/StaffGuidePanel'
+import AttendancePanel from './components/AttendancePanel'
+import PushAlertsAndArchivePanel from './components/PushAlertsAndArchivePanel'
 
 const PRIMARY_TABS = [
   { id: 'home', label: 'Home', icon: Home },
@@ -41,8 +46,10 @@ const PRIMARY_TABS = [
 ]
 
 const ADMIN_TABS = [
+  { id: 'attendance', label: 'Attendance & Selfies', icon: UserCheck },
+  { id: 'inventory', label: 'Stock & Utensils', icon: Package },
   { id: 'payroll', label: 'Payroll & Leaves', icon: Users },
-  { id: 'inventory', label: 'Stock & Chemicals', icon: Package },
+  { id: 'records', label: 'Records, Alerts & Vault', icon: FolderSearch },
   { id: 'quotes', label: 'Quotes & Pickups', icon: FileText },
   { id: 'enquiries', label: 'Enquiries (Leads)', icon: MessageSquarePlus },
   { id: 'whatsapp', label: 'WhatsApp Offers', icon: MessageSquare },
@@ -61,6 +68,8 @@ export default function App() {
   const dropdownRef = useRef(null)
 
   const isOwner = auth?.user?.role === 'OWNER'
+  const hierarchyRole = auth?.user?.hierarchy_role || (isOwner ? 'SUPER_ADMIN' : 'EMPLOYEE')
+  const isSuperAdmin = hierarchyRole === 'SUPER_ADMIN'
 
   useEffect(() => {
     apiClient
@@ -98,7 +107,15 @@ export default function App() {
   }
 
   const navigateTo = (tabId) => {
-    const ownerOnlyIds = ['payroll', 'inventory', 'quotes', 'enquiries', 'whatsapp', 'analytics']
+    const ownerOnlyIds = [
+      'attendance',
+      'payroll',
+      'records',
+      'quotes',
+      'enquiries',
+      'whatsapp',
+      'analytics',
+    ]
     if (!isOwner && ownerOnlyIds.includes(tabId)) {
       return
     }
@@ -151,15 +168,33 @@ export default function App() {
             {/* Role Badge */}
             <span
               className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold ${
-                isOwner
+                isSuperAdmin
                   ? 'bg-yellow-400 text-zinc-950'
-                  : 'border border-zinc-700 bg-zinc-900 text-zinc-200'
+                  : isOwner
+                    ? 'bg-emerald-400 text-zinc-950'
+                    : 'border border-zinc-700 bg-zinc-900 text-zinc-200'
               }`}
             >
               {isOwner && <Shield className="h-3 w-3" />}
               <span className="hidden sm:inline">{auth.user?.display_name} &bull;</span>{' '}
-              {isOwner ? 'Owner' : 'Staff'}
+              {isSuperAdmin
+                ? 'Super Admin'
+                : isOwner
+                  ? `Branch (${auth.user?.branch_code || 'Franchise'})`
+                  : 'Staff'}
             </span>
+
+            {isSuperAdmin && (
+              <button
+                type="button"
+                onClick={() => navigateTo('records')}
+                title="Phone Alerts & Deleted Vault"
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-semibold text-yellow-400 hover:border-yellow-400"
+              >
+                <Bell className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Alerts</span>
+              </button>
+            )}
 
             {/* API Status */}
             <div className="hidden items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-semibold sm:flex">
@@ -250,18 +285,32 @@ export default function App() {
                 )}
               </div>
             ) : (
-              <button
-                type="button"
-                onClick={() => navigateTo('guide')}
-                className={`flex items-center gap-1.5 border-b-2 px-4 py-2.5 text-sm font-semibold whitespace-nowrap transition ${
-                  activeTab === 'guide'
-                    ? 'border-yellow-400 bg-zinc-900/70 text-yellow-400'
-                    : 'border-transparent text-zinc-300 hover:bg-zinc-900/40 hover:text-white'
-                }`}
-              >
-                <BookOpen className="h-4 w-4" />
-                Staff Guide
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('inventory')}
+                  className={`flex items-center gap-1.5 border-b-2 px-4 py-2.5 text-sm font-semibold whitespace-nowrap transition ${
+                    activeTab === 'inventory'
+                      ? 'border-yellow-400 bg-zinc-900/70 text-yellow-400'
+                      : 'border-transparent text-zinc-300 hover:bg-zinc-900/40 hover:text-white'
+                  }`}
+                >
+                  <Package className="h-4 w-4" />
+                  Stock Usage
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('guide')}
+                  className={`flex items-center gap-1.5 border-b-2 px-4 py-2.5 text-sm font-semibold whitespace-nowrap transition ${
+                    activeTab === 'guide'
+                      ? 'border-yellow-400 bg-zinc-900/70 text-yellow-400'
+                      : 'border-transparent text-zinc-300 hover:bg-zinc-900/40 hover:text-white'
+                  }`}
+                >
+                  <BookOpen className="h-4 w-4" />
+                  Staff Guide
+                </button>
+              </>
             )}
           </div>
         </nav>
@@ -281,8 +330,15 @@ export default function App() {
             }}
           />
         )}
-        {activeTab === 'kanban' && <KanbanBoard refreshTrigger={kanbanRefresh} />}
+        {activeTab === 'kanban' && <KanbanBoard refreshTrigger={kanbanRefresh} isOwner={isOwner} />}
         {activeTab === 'payments' && <PaymentsAndCashbookPanel isOwner={isOwner} />}
+        {activeTab === 'inventory' && <InventoryPanel hierarchyRole={hierarchyRole} />}
+        {isOwner && activeTab === 'attendance' && (
+          <AttendancePanel isSuperAdmin={isSuperAdmin} />
+        )}
+        {isOwner && activeTab === 'records' && (
+          <PushAlertsAndArchivePanel isSuperAdmin={isSuperAdmin} />
+        )}
         {isOwner && activeTab === 'quotes' && (
           <EstimatesAndPickupsPanel
             onJobConverted={() => {
@@ -300,10 +356,9 @@ export default function App() {
           />
         )}
         {isOwner && activeTab === 'payroll' && <PayrollPanel />}
-        {isOwner && activeTab === 'inventory' && <InventoryPanel />}
         {isOwner && activeTab === 'whatsapp' && <WhatsAppFeed />}
         {isOwner && activeTab === 'analytics' && <AnalyticsPanel />}
-        {activeTab === 'guide' && <StaffGuidePanel />}
+        {activeTab === 'guide' && <StaffGuidePanel onNavigate={navigateTo} />}
       </main>
 
       {/* Mobile Bottom Navigation Bar */}
@@ -361,7 +416,13 @@ export default function App() {
               </button>
             </div>
             <div className="grid grid-cols-3 gap-2">
-              {(isOwner ? ADMIN_TABS : [{ id: 'guide', label: 'Staff Guide', icon: BookOpen }]).map(
+              {(isOwner
+                ? ADMIN_TABS
+                : [
+                    { id: 'inventory', label: 'Stock Usage', icon: Package },
+                    { id: 'guide', label: 'Staff Guide', icon: BookOpen },
+                  ]
+              ).map(
                 ({ id, label, icon: Icon }) => {
                   const active = activeTab === id
                   return (

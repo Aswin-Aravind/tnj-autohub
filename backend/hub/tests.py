@@ -775,24 +775,35 @@ class AuthAndRoleAuthorizationTests(TestCase):
         self.assertTrue(len(emps) > 0)
         self.assertNotIn("base_monthly_salary", emps[0])
 
-        # Staff CANNOT access Owner modules
+        # Staff CANNOT access Owner modules or Super Admin master stock writes
         for owner_url in [
             "/api/payroll/",
             "/api/damages/",
             "/api/cashbook/summary/",
-            "/api/consumables/",
             "/api/campaigns/",
             "/api/analytics/executive/",
             "/api/estimates/",
             "/api/enquiries/",
             "/api/pickups/",
             "/api/warranties/",
+            "/api/super-admin-attendance/",
+            "/api/push/subscriptions/",
+            "/api/records/archive/",
         ]:
             self.assertEqual(
                 self.client.get(owner_url).status_code,
                 403,
                 f"Expected 403 for staff on {owner_url}",
             )
+        self.assertEqual(self.client.get("/api/consumables/").status_code, 200)
+        self.assertEqual(
+            self.client.post(
+                "/api/consumables/",
+                {"name": "Illegal", "sku": "NO-STAFF-1", "unit": "ml"},
+                format="json",
+            ).status_code,
+            403,
+        )
 
     def test_owner_can_create_employee_login_and_access_all_modules(self):
         owner_login = self.client.post(
@@ -979,3 +990,299 @@ class AuthAndRoleAuthorizationTests(TestCase):
         )
         self.assertEqual(bike_job.status_code, 201)
         self.assertEqual(Decimal(bike_job.json()["total_amount"]), Decimal("200.00"))
+
+    def test_three_mode_stock_deductions_and_low_stock_alert(self):
+        from hub.models import StockMovementLog
+
+        staff_token = self.client.post(
+            "/api/auth/login/",
+            {"username": "staff", "password": "staff123"},
+            format="json",
+        ).json()["access"]
+        owner_token = self.client.post(
+            "/api/auth/login/",
+            {"username": "owner", "password": "owner123"},
+            format="json",
+        ).json()["access"]
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {staff_token}")
+        wash_svc = ServiceItem.objects.get(code="full-body-washing")
+        job_res = self.client.post(
+            "/api/jobs/",
+            {
+                "registration_number": "KL07ST1122",
+                "owner_name": "Stock Test",
+                "whatsapp_number": "9895005544",
+                "vehicle_class": "HATCHBACK",
+                "service_ids": [wash_svc.id],
+            },
+            format="json",
+        )
+        self.assertEqual(job_res.status_code, 201)
+        job_id = job_res.json()["id"]
+
+        # Deduct bulk chemical down to threshold -> triggers is_low_stock & logs movement
+        shampoo = ConsumableItem.objects.get(sku="CHEM-FOAM-01")
+        usage_res = self.client.post(
+            "/api/consumables/log-usage/",
+            {
+                "consumable_id": shampoo.id,
+                "job_card_id": job_id,
+                "quantity_used": "12500.00",
+                "notes": "Bulk foam usage",
+            },
+            format="json",
+        )
+        self.assertEqual(usage_res.status_code, 201)
+        shampoo.refresh_from_db()
+        self.assertTrue(shampoo.is_low_stock)
+        self.assertEqual(
+            StockMovementLog.objects.filter(item=shampoo, change_type="USED").count(), 1
+        )
+
+        # Opened New Can quick deduction (500 ml)
+        can_res = self.client.post(
+            f"/api/consumables/{shampoo.id}/open-can/",
+            {"job_card_id": job_id},
+            format="json",
+        )
+        self.assertEqual(can_res.status_code, 201)
+        shampoo.refresh_from_db()
+        self.assertEqual(shampoo.current_stock, Decimal("2000.00"))
+
+        # Home dashboard reflects low stock count
+        dash = self.client.get("/api/dashboard/home/").json()
+        self.assertGreaterEqual(dash["low_stock_items"], 1)
+
+        # UTENSIL_TOOL requires mandatory reason on damaged report; Staff cannot restock/edit count
+        pad = ConsumableItem.objects.get(sku="PAD-HC-05")
+        bad_dmg = self.client.post(
+            f"/api/consumables/{pad.id}/report-damaged/",
+            {"quantity_damaged": "2.00", "reason": "   "},
+            format="json",
+        )
+        self.assertEqual(bad_dmg.status_code, 400)
+
+        ok_dmg = self.client.post(
+            f"/api/consumables/{pad.id}/report-damaged/",
+            {"quantity_damaged": "2.00", "reason": "Backing plate velcro torn"},
+            format="json",
+        )
+        self.assertEqual(ok_dmg.status_code, 201)
+        pad.refresh_from_db()
+        self.assertEqual(pad.current_stock, Decimal("12.00"))
+
+        # Direct PATCH to utensil count is blocked even for Super Admin
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {owner_token}")
+        direct_patch = self.client.patch(
+            f"/api/consumables/{pad.id}/",
+            {"current_stock": "99.00"},
+            format="json",
+        )
+        self.assertEqual(direct_patch.status_code, 400)
+
+    def test_tamper_proof_attendance_hashes_watermark_and_gps(self):
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+        from hub.models import AttendanceEditLog, SuperAdminAttendance
+
+        owner_token = self.client.post(
+            "/api/auth/login/",
+            {"username": "owner", "password": "owner123"},
+            format="json",
+        ).json()["access"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {owner_token}")
+
+        # 1. Employee attendance >24h requires audit edit_reason
+        emp = Employee.objects.first()
+        old_date = (datetime.now(dt_timezone.utc).date() - timedelta(days=3)).isoformat()
+        rec = AttendanceRecord.objects.create(
+            employee=emp, date=old_date, status=AttendanceRecord.Status.PRESENT
+        )
+        no_reason = self.client.post(
+            "/api/attendance/",
+            {"employee": emp.id, "date": old_date, "status": "UNPAID_LEAVE"},
+            format="json",
+        )
+        self.assertEqual(no_reason.status_code, 400)
+
+        with_reason = self.client.post(
+            "/api/attendance/",
+            {
+                "employee": emp.id,
+                "date": old_date,
+                "status": "UNPAID_LEAVE",
+                "edit_reason": "Supervisor correction after shift log",
+            },
+            format="json",
+        )
+        self.assertEqual(with_reason.status_code, 200)
+        self.assertEqual(AttendanceEditLog.objects.filter(attendance=rec).count(), 1)
+
+        # 2. Super Admin selfie: create two genuinely distinct gradient/pattern images
+        def make_pattern_bytes(seed_offset: int, crop: bool = False) -> bytes:
+            im = Image.new("RGB", (220, 220))
+            draw = ImageDraw.Draw(im)
+            for y in range(0, 220, 10):
+                for x in range(0, 220, 10):
+                    r = (x * 3 + seed_offset * 47) % 255
+                    g = (y * 5 + seed_offset * 83) % 255
+                    b = ((x + y) * 2 + seed_offset * 29) % 255
+                    draw.rectangle([x, y, x + 10, y + 10], fill=(r, g, b))
+            if crop:
+                im = im.crop((4, 4, 216, 216)).resize((220, 220))
+            buf = BytesIO()
+            im.save(buf, format="PNG")
+            return buf.getvalue()
+
+        img1 = make_pattern_bytes(1, crop=False)
+        res1 = self.client.post(
+            "/api/super-admin-attendance/",
+            {
+                "selfie": SimpleUploadedFile("s1.png", img1, content_type="image/png"),
+                "latitude": "9.671700",
+                "longitude": "76.533800",
+            },
+            format="multipart",
+        )
+        self.assertEqual(res1.status_code, 201)
+        self.assertEqual(res1.json()["gps_status"], "ON_SITE")
+
+        # Exact duplicate rejected
+        dup1 = self.client.post(
+            "/api/super-admin-attendance/",
+            {
+                "selfie": SimpleUploadedFile("s1_copy.png", img1, content_type="image/png"),
+                "latitude": "9.671700",
+                "longitude": "76.533800",
+            },
+            format="multipart",
+        )
+        self.assertEqual(dup1.status_code, 400)
+
+        # Near-identical / slightly cropped version rejected via dHash
+        img1_cropped = make_pattern_bytes(1, crop=True)
+        dup_crop = self.client.post(
+            "/api/super-admin-attendance/",
+            {
+                "selfie": SimpleUploadedFile("s1_crop.png", img1_cropped, content_type="image/png"),
+                "latitude": "9.671700",
+                "longitude": "76.533800",
+            },
+            format="multipart",
+        )
+        self.assertEqual(dup_crop.status_code, 400)
+
+        # Distinct photo far outside garage radius flagged OUTSIDE_GARAGE
+        img2 = make_pattern_bytes(9, crop=False)
+        res2 = self.client.post(
+            "/api/super-admin-attendance/",
+            {
+                "selfie": SimpleUploadedFile("s2.png", img2, content_type="image/png"),
+                "latitude": "9.850000",
+                "longitude": "76.533800",
+            },
+            format="multipart",
+        )
+        self.assertEqual(res2.status_code, 201)
+        self.assertEqual(res2.json()["gps_status"], "OUTSIDE_GARAGE")
+        self.assertGreater(res2.json()["distance_meters"], 150)
+
+        # Clean up generated selfie files
+        for att in SuperAdminAttendance.all_objects.all():
+            if att.selfie:
+                att.selfie.delete(save=False)
+
+    def test_push_subscription_activity_log_branch_and_soft_delete(self):
+        from hub.models import Branch, JobCardActivityLog, PushSubscription
+
+        owner_token = self.client.post(
+            "/api/auth/login/",
+            {"username": "owner", "password": "owner123"},
+            format="json",
+        ).json()["access"]
+        franchise_token = self.client.post(
+            "/api/auth/login/",
+            {"username": "franchise", "password": "branch123"},
+            format="json",
+        ).json()["access"]
+
+        # 1. Push Subscription CRUD (Super Admin only)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {owner_token}")
+        sub_res = self.client.post(
+            "/api/push/subscriptions/",
+            {
+                "endpoint": "https://fcm.googleapis.com/fcm/send/demo-device-1",
+                "p256dh": "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7Dk=",
+                "auth": "tBHItJI5svbpez7KI4CCXg==",
+                "device_label": "Partner Phone",
+                "notification_mode": "ALL_STAGES",
+            },
+            format="json",
+        )
+        self.assertEqual(sub_res.status_code, 201)
+        sub_id = sub_res.json()["id"]
+        self.assertEqual(PushSubscription.objects.count(), 1)
+        self.assertEqual(self.client.get("/api/push/subscriptions/").status_code, 200)
+        self.assertEqual(self.client.post("/api/push/test/").status_code, 200)
+
+        # 2. JobCard Activity Timeline & Soft Delete -> Restore
+        wash_svc = ServiceItem.objects.get(code="full-body-washing")
+        hq = Branch.objects.get(code="AYM-HQ")
+        job_res = self.client.post(
+            "/api/jobs/",
+            {
+                "registration_number": "KL07AC4455",
+                "owner_name": "Timeline Owner",
+                "whatsapp_number": "9895006655",
+                "vehicle_class": "HATCHBACK",
+                "service_ids": [wash_svc.id],
+                "branch_id": hq.id,
+            },
+            format="json",
+        )
+        self.assertEqual(job_res.status_code, 201)
+        job_id = job_res.json()["id"]
+        self.assertEqual(
+            JobCardActivityLog.objects.filter(job_card_id=job_id, action="CHECKED_IN").count(),
+            1,
+        )
+
+        # Soft-delete the job card as Owner -> hidden from active list
+        del_res = self.client.delete(f"/api/jobs/{job_id}/")
+        self.assertEqual(del_res.status_code, 204)
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}/").status_code, 404)
+
+        # 3. Franchise Owner cannot see HQ jobs, deleted vault, or push subscriptions
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {franchise_token}")
+        self.assertEqual(
+            self.client.get("/api/records/archive/?only_deleted=true").status_code, 403
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/records/restore/",
+                {"category": "CUSTOMER_BILLS", "id": job_id},
+                format="json",
+            ).status_code,
+            403,
+        )
+        self.assertEqual(self.client.get("/api/push/subscriptions/").status_code, 403)
+        self.assertEqual(self.client.get("/api/jobs/").json()["count"], 0)
+
+        # 4. Super Admin sees soft-deleted item in Vault and restores it
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {owner_token}")
+        vault = self.client.get("/api/records/archive/?only_deleted=true&category=CUSTOMER_BILLS").json()
+        self.assertTrue(any(r["id"] == job_id and r["is_deleted"] for r in vault["results"]))
+
+        restore_res = self.client.post(
+            "/api/records/restore/",
+            {"category": "CUSTOMER_BILLS", "id": job_id},
+            format="json",
+        )
+        self.assertEqual(restore_res.status_code, 200)
+        self.assertEqual(self.client.get(f"/api/jobs/{job_id}/").status_code, 200)
+
+        # Clean up push subscription
+        self.assertEqual(
+            self.client.delete(f"/api/push/subscriptions/{sub_id}/").status_code, 204
+        )

@@ -6,3 +6,5 @@ django-cors-headers>=4.6,<5.0
 pymysql>=1.1,<2.0
 cryptography>=44.0
 python-dotenv>=1.0,<2.0
+Pillow>=11.0
+pywebpush>=2.0

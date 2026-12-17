@@ -5,11 +5,13 @@ from django.db import transaction
 
 from hub.models import (
     Bay,
+    Branch,
     ConsumableItem,
     Employee,
     ServiceItem,
     ServicePrice,
     ShopSettings,
+    UserRoleProfile,
     Vehicle,
 )
 
@@ -19,6 +21,25 @@ class Command(BaseCommand):
 
     @transaction.atomic
     def handle(self, *args, **options):
+        hq_branch, _ = Branch.objects.get_or_create(
+            code="AYM-HQ",
+            defaults={
+                "name": "T&J AutoHub — Ayamkudy HQ",
+                "address": "Kappela Junction, Ayamkudy",
+                "is_headquarters": True,
+                "is_active": True,
+            },
+        )
+        ktm_branch, _ = Branch.objects.get_or_create(
+            code="KTM-01",
+            defaults={
+                "name": "T&J AutoHub — Kottayam Franchise",
+                "address": "Baker Junction, Kottayam",
+                "is_headquarters": False,
+                "is_active": True,
+            },
+        )
+
         ShopSettings.objects.get_or_create(
             id=1,
             defaults={
@@ -204,14 +225,18 @@ class Command(BaseCommand):
             ("Coating Booth", Bay.BayType.COATING, False, True),
         ]
         for name, b_type, has_lift, has_ir in bays:
-            Bay.objects.get_or_create(
+            bay_obj, _ = Bay.objects.get_or_create(
                 name=name,
                 defaults={
+                    "branch": hq_branch,
                     "bay_type": b_type,
                     "has_hydraulic_lift": has_lift,
                     "has_ir_curing_lamp": has_ir,
                 },
             )
+            if bay_obj.branch_id is None:
+                bay_obj.branch = hq_branch
+                bay_obj.save(update_fields=["branch"])
 
         employees = [
             ("Arjun Nair", "9847000001", Employee.Role.WASHER, ["WASH", "UNDERBODY"], Decimal("14000.00")),
@@ -220,34 +245,49 @@ class Command(BaseCommand):
             ("Sajith Menon", "9847000004", Employee.Role.INSPECTOR, ["QC", "WASH", "DETAILING"], Decimal("22000.00")),
         ]
         for name, phone, role, skills, salary in employees:
-            Employee.objects.get_or_create(
+            emp_obj, _ = Employee.objects.get_or_create(
                 phone=phone,
                 defaults={
+                    "branch": hq_branch,
                     "name": name,
                     "role": role,
                     "skills": skills,
                     "base_monthly_salary": salary,
                 },
             )
+            if emp_obj.branch_id is None:
+                emp_obj.branch = hq_branch
+                emp_obj.save(update_fields=["branch"])
 
         consumables = [
-            ("Snow Foam Wash Shampoo", "CHEM-FOAM-01", "ml", Decimal("15000.00"), Decimal("3000.00"), Decimal("0.35")),
-            ("9H Ceramic Coating 50ml Vial", "COAT-CER-9H", "bottle", Decimal("12.00"), Decimal("4.00"), Decimal("2400.00")),
-            ("TPU Self-Healing PPF Roll", "FILM-PPF-60", "sqft", Decimal("320.00"), Decimal("80.00"), Decimal("165.00")),
-            ("Rubberized Underbody Coat", "CHEM-UBC-01", "ml", Decimal("8000.00"), Decimal("2000.00"), Decimal("0.65")),
-            ("Heavy Cut Polishing Pad", "PAD-HC-05", "pad", Decimal("14.00"), Decimal("5.00"), Decimal("320.00")),
+            ("Snow Foam Wash Shampoo", "CHEM-FOAM-01", ConsumableItem.ItemType.CHEMICAL_BULK, "ml", "", Decimal("500.00"), Decimal("15000.00"), Decimal("3000.00"), Decimal("0.35")),
+            ("9H Ceramic Coating 50ml Vial", "COAT-CER-9H", ConsumableItem.ItemType.HIGH_VALUE_MEASURED, "bottle", "CER-9H-B01", Decimal("1.00"), Decimal("12.00"), Decimal("4.00"), Decimal("2400.00")),
+            ("TPU Self-Healing PPF Roll", "FILM-PPF-60", ConsumableItem.ItemType.HIGH_VALUE_MEASURED, "sqft", "PPF-ROLL-01", Decimal("0.00"), Decimal("320.00"), Decimal("80.00"), Decimal("165.00")),
+            ("Rubberized Underbody Coat", "CHEM-UBC-01", ConsumableItem.ItemType.CHEMICAL_BULK, "ml", "", Decimal("1000.00"), Decimal("8000.00"), Decimal("2000.00"), Decimal("0.65")),
+            ("Heavy Cut Polishing Pad", "PAD-HC-05", ConsumableItem.ItemType.UTENSIL_TOOL, "pcs", "", Decimal("0.00"), Decimal("14.00"), Decimal("5.00"), Decimal("320.00")),
+            ("Plush Microfiber Drying Towel", "TOOL-MF-01", ConsumableItem.ItemType.UTENSIL_TOOL, "pcs", "", Decimal("0.00"), Decimal("25.00"), Decimal("8.00"), Decimal("180.00")),
         ]
-        for name, sku, unit, stock, thresh, cost in consumables:
-            ConsumableItem.objects.get_or_create(
+        for name, sku, i_type, unit, serial, can_sz, stock, thresh, cost in consumables:
+            item_obj, created = ConsumableItem.all_objects.get_or_create(
                 sku=sku,
                 defaults={
+                    "branch": hq_branch,
+                    "item_type": i_type,
                     "name": name,
                     "unit": unit,
+                    "serial_or_batch": serial,
+                    "can_size": can_sz,
                     "current_stock": stock,
                     "reorder_threshold": thresh,
                     "cost_per_unit": cost,
                 },
             )
+            if not created and item_obj.branch_id is None:
+                item_obj.branch = hq_branch
+                item_obj.item_type = i_type
+                item_obj.serial_or_batch = item_obj.serial_or_batch or serial
+                item_obj.can_size = item_obj.can_size or can_sz
+                item_obj.save(update_fields=["branch", "item_type", "serial_or_batch", "can_size"])
 
         sample_vehicles = [
             ("KL07AB1234", "Anand Raj", "9895001122", Vehicle.VehicleClass.COMPACT_SUV, "Hyundai Creta", "White", 4),
@@ -267,15 +307,45 @@ class Command(BaseCommand):
                 },
             )
 
-        # Seed default Owner & Staff logins if not already created
+        # Seed 3 Super Admin accounts + 1 Sample Franchise Owner + Staff login
         User = get_user_model()
-        if not User.objects.filter(username="owner").exists():
-            User.objects.create_superuser(
-                username="owner",
-                email="owner@tnjautohub.local",
-                password="owner123",
-                first_name="T&J Owner",
+        for uname, display_n in [
+            ("owner", "Super Admin 1"),
+            ("partner2", "Super Admin 2"),
+            ("partner3", "Super Admin 3"),
+        ]:
+            u = User.objects.filter(username=uname).first()
+            if u is None:
+                u = User.objects.create_superuser(
+                    username=uname,
+                    email=f"{uname}@tnjautohub.local",
+                    password="owner123",
+                    first_name=display_n,
+                )
+            UserRoleProfile.objects.get_or_create(
+                user=u,
+                defaults={
+                    "hierarchy_role": UserRoleProfile.HierarchyRole.SUPER_ADMIN,
+                    "branch": None,
+                },
             )
+
+        fr_user = User.objects.filter(username="franchise").first()
+        if fr_user is None:
+            fr_user = User.objects.create_user(
+                username="franchise",
+                password="branch123",
+                first_name="Kottayam Franchise Owner",
+                is_staff=True,
+                is_superuser=False,
+            )
+        UserRoleProfile.objects.get_or_create(
+            user=fr_user,
+            defaults={
+                "hierarchy_role": UserRoleProfile.HierarchyRole.FRANCHISE_OWNER,
+                "branch": ktm_branch,
+            },
+        )
 
         arjun = Employee.objects.filter(phone="9847000001").first()
         staff_user = User.objects.filter(username="staff").first()
@@ -286,6 +356,13 @@ class Command(BaseCommand):
                 first_name="Arjun Nair",
                 is_staff=False,
             )
+        UserRoleProfile.objects.get_or_create(
+            user=staff_user,
+            defaults={
+                "hierarchy_role": UserRoleProfile.HierarchyRole.EMPLOYEE,
+                "branch": hq_branch,
+            },
+        )
         if arjun and arjun.user is None:
             arjun.user = staff_user
             arjun.save(update_fields=["user"])

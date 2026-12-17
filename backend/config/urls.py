@@ -46,5 +46,10 @@ if dist_dir.exists():
             serve,
             {"path": "logo.png", "document_root": str(dist_dir)},
         ),
-        re_path(r"^(?!api/|admin/|media/|static/).*$", spa_index, name="spa-index"),
+        path(
+            "sw.js",
+            serve,
+            {"path": "sw.js", "document_root": str(dist_dir)},
+        ),
+        re_path(r"^(?!api/|admin/|media/|static/|sw\.js$).*$", spa_index, name="spa-index"),
     ]

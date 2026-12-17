@@ -1,5 +1,7 @@
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import F, Q
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, OpenApiTypes, extend_schema
 from rest_framework import status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
@@ -9,7 +11,27 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .analytics_services import get_executive_analytics
-from .permissions import IsOwnerOrReadOnly, IsOwnerRole
+from .attendance_services import (
+    IST,
+    mark_employee_attendance,
+    submit_super_admin_selfie,
+)
+from .permissions import (
+    IsOwnerOrReadOnly,
+    IsOwnerRole,
+    IsSuperAdmin,
+    IsSuperAdminOrReadOnly,
+    get_hierarchy_role,
+    get_user_branch,
+    scope_queryset_by_branch,
+)
+from .push_services import (
+    actor_label,
+    dispatch_push_notification,
+    get_vapid_public_key,
+    log_job_activity,
+    send_test_push_to_user,
+)
 from .broadcast_services import (
     dispatch_offer_campaign,
     handle_whatsapp_opt_out,
@@ -20,6 +42,7 @@ from .dsa_engine import PlateAutocompleteTrie, plate_trie
 from .models import (
     AttendanceRecord,
     Bay,
+    Branch,
     CashbookTransaction,
     ConsumableItem,
     ConsumableUsage,
@@ -29,19 +52,27 @@ from .models import (
     Estimate,
     IntakePhoto,
     JobCard,
+    JobCardActivityLog,
     OfferCampaign,
     PayrollRecord,
     PickupDropRequest,
+    PushSubscription,
     SalaryAdvance,
     ServiceItem,
+    StockMovementLog,
+    SuperAdminAttendance,
+    UserRoleProfile,
     Vehicle,
     WarrantyRecord,
     WhatsAppMessageLog,
 )
 from .payroll_services import (
+    adjust_consumable_stock,
     generate_monthly_payroll,
     log_consumable_usage,
     mark_payroll_paid,
+    open_new_chemical_can,
+    report_damaged_utensil,
     restock_consumable,
 )
 from .phase5_services import (
@@ -51,9 +82,11 @@ from .phase5_services import (
     get_home_dashboard_summary,
 )
 from .serializers import (
+    AdjustStockRequestSerializer,
     AttendanceRecordSerializer,
     BayRecommendRequestSerializer,
     BaySerializer,
+    BranchSerializer,
     CashbookTransactionSerializer,
     ConsumableItemSerializer,
     ConsumableUsageSerializer,
@@ -70,14 +103,19 @@ from .serializers import (
     JobTransitionRequestSerializer,
     LogConsumableUsageRequestSerializer,
     OfferCampaignSerializer,
+    OpenCanRequestSerializer,
     PayrollGenerateRequestSerializer,
     PayrollRecordSerializer,
     PickupDropRequestSerializer,
+    PushSubscriptionSerializer,
+    ReportDamagedUtensilSerializer,
     RestockRequestSerializer,
     SalaryAdvanceSerializer,
     ServiceItemSerializer,
     SettlePaymentRequestSerializer,
     ShopSettingsSerializer,
+    StockMovementLogSerializer,
+    SuperAdminAttendanceSerializer,
     VehicleSerializer,
     WarrantyTrackerSerializer,
     WhatsAppMessageLogSerializer,
@@ -234,6 +272,24 @@ class ServiceItemViewSet(viewsets.ReadOnlyModelViewSet):
     pagination_class = None
 
 
+class BranchViewSet(viewsets.ModelViewSet):
+    """Studio & Franchise branches: Super Admins manage all; branch users see their own branch."""
+
+    queryset = Branch.objects.all()
+    serializer_class = BranchSerializer
+    permission_classes = [IsSuperAdminOrReadOnly]
+    pagination_class = None
+
+    def get_queryset(self):
+        qs = Branch.objects.filter(is_active=True)
+        if get_hierarchy_role(self.request.user) == UserRoleProfile.HierarchyRole.SUPER_ADMIN:
+            return Branch.objects.all()
+        user_branch = get_user_branch(self.request.user)
+        if user_branch:
+            return qs.filter(id=user_branch.id)
+        return qs.filter(is_headquarters=True)
+
+
 class BayViewSet(viewsets.ModelViewSet):
     """Shop wash/detailing bays with Min-Heap scheduling recommendations."""
 
@@ -241,6 +297,15 @@ class BayViewSet(viewsets.ModelViewSet):
     serializer_class = BaySerializer
     permission_classes = [IsOwnerOrReadOnly]
     pagination_class = None
+
+    def get_queryset(self):
+        qs = Bay.objects.select_related("branch").all()
+        branch_param = self.request.query_params.get("branch_id")
+        return scope_queryset_by_branch(qs, self.request.user, branch_param)
+
+    def perform_create(self, serializer):
+        branch = serializer.validated_data.get("branch") or get_user_branch(self.request.user)
+        serializer.save(branch=branch)
 
     @extend_schema(request=BayRecommendRequestSerializer, responses=BaySerializer)
     @action(
@@ -274,25 +339,48 @@ class BayViewSet(viewsets.ModelViewSet):
 class EmployeeViewSet(viewsets.ModelViewSet):
     """Shop staff and certified detailing specialists."""
 
-    queryset = Employee.objects.select_related("user").all()
+    queryset = Employee.objects.select_related("user", "branch").all()
     serializer_class = EmployeeSerializer
     permission_classes = [IsOwnerOrReadOnly]
     pagination_class = None
 
+    def get_queryset(self):
+        qs = Employee.objects.select_related("user", "branch").all()
+        branch_param = self.request.query_params.get("branch_id")
+        return scope_queryset_by_branch(qs, self.request.user, branch_param)
 
-class JobCardViewSet(viewsets.ReadOnlyModelViewSet):
-    """Live Job Cards: intake check-in, Kanban transitions, detailing DAG, photos, and split-tender billing."""
+    def perform_create(self, serializer):
+        branch = serializer.validated_data.get("branch") or get_user_branch(self.request.user)
+        serializer.save(branch=branch)
+
+
+class JobCardViewSet(viewsets.ModelViewSet):
+    """Live Job Cards: intake check-in, Kanban transitions, detailing progress, photos, activity log & soft-delete."""
 
     serializer_class = JobCardSerializer
+    http_method_names = ["get", "post", "delete", "head", "options"]
+
+    def get_permissions(self):
+        if self.action == "destroy":
+            return [IsOwnerRole()]
+        return [IsAuthenticated()]
 
     def get_queryset(self):
         qs = (
             JobCard.objects.select_related(
-                "vehicle", "bay", "assigned_employee", "qc_inspector"
+                "vehicle", "bay", "branch", "assigned_employee", "qc_inspector"
             )
-            .prefetch_related("line_items__service", "photos", "warranties__service")
+            .prefetch_related(
+                "line_items__service",
+                "photos",
+                "warranties__service",
+                "activity_logs__performed_by",
+            )
             .all()
         )
+        branch_param = self.request.query_params.get("branch_id")
+        qs = scope_queryset_by_branch(qs, self.request.user, branch_param)
+
         status_filter = self.request.query_params.get("status")
         if status_filter:
             qs = qs.filter(status=status_filter)
@@ -305,12 +393,19 @@ class JobCardViewSet(viewsets.ReadOnlyModelViewSet):
             )
         return qs
 
+    def perform_destroy(self, instance):
+        instance.soft_delete(self.request.user)
+
     @extend_schema(request=JobCheckInRequestSerializer, responses={201: JobCardSerializer})
     def create(self, request):
         serializer = JobCheckInRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        data = dict(serializer.validated_data)
+        user_branch = get_user_branch(request.user)
+        if get_hierarchy_role(request.user) != UserRoleProfile.HierarchyRole.SUPER_ADMIN and user_branch:
+            data["branch_id"] = user_branch.id
         try:
-            job_card = create_job_card_checkin(**serializer.validated_data)
+            job_card = create_job_card_checkin(**data, actor=request.user)
         except DjangoValidationError as exc:
             return Response(
                 {"detail": exc.messages if hasattr(exc, "messages") else str(exc)},
@@ -327,7 +422,7 @@ class JobCardViewSet(viewsets.ReadOnlyModelViewSet):
         serializer.is_valid(raise_exception=True)
         try:
             updated = transition_job_status(
-                job_card=job_card, **serializer.validated_data
+                job_card=job_card, **serializer.validated_data, actor=request.user
             )
         except DjangoValidationError as exc:
             return Response(
@@ -345,7 +440,7 @@ class JobCardViewSet(viewsets.ReadOnlyModelViewSet):
         serializer.is_valid(raise_exception=True)
         try:
             updated = advance_detailing_stage(
-                job_card, serializer.validated_data["target_stage"]
+                job_card, serializer.validated_data["target_stage"], actor=request.user
             )
         except DjangoValidationError as exc:
             return Response(
@@ -361,7 +456,9 @@ class JobCardViewSet(viewsets.ReadOnlyModelViewSet):
         job_card = self.get_object()
         serializer = SettlePaymentRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        updated = settle_job_payment(job_card=job_card, **serializer.validated_data)
+        updated = settle_job_payment(
+            job_card=job_card, **serializer.validated_data, actor=request.user
+        )
         updated = self.get_queryset().get(pk=updated.pk)
         return Response(JobCardSerializer(updated).data)
 
@@ -377,6 +474,12 @@ class JobCardViewSet(viewsets.ReadOnlyModelViewSet):
         serializer = IntakePhotoSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         photo = IntakePhoto.objects.create(job_card=job_card, **serializer.validated_data)
+        log_job_activity(
+            job_card=job_card,
+            action=JobCardActivityLog.Action.PHOTO_ADDED,
+            summary=f"Uploaded {photo.photo_stage} photo ({photo.panel_label}) by {actor_label(request.user)}",
+            user=request.user,
+        )
         return Response(
             IntakePhotoSerializer(photo).data, status=status.HTTP_201_CREATED
         )
@@ -393,13 +496,7 @@ class JobCardViewSet(viewsets.ReadOnlyModelViewSet):
             return Response(
                 {"detail": "Photo not found."}, status=status.HTTP_404_NOT_FOUND
             )
-        if photo.image:
-            try:
-                photo.image.close()
-                photo.image.delete(save=False)
-            except OSError:
-                pass
-        photo.delete()
+        photo.soft_delete(request.user)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -412,52 +509,238 @@ class WhatsAppMessageLogViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 class AttendanceRecordViewSet(viewsets.ModelViewSet):
-    """Daily attendance & leave log (upserts cleanly per employee + date)."""
+    """Daily attendance & leave log with silent marker tracking and >24h edit audit trail."""
 
-    queryset = AttendanceRecord.objects.select_related("employee").all()
+    queryset = AttendanceRecord.objects.select_related("employee", "marked_by").prefetch_related("edit_logs__edited_by").all()
     serializer_class = AttendanceRecordSerializer
     permission_classes = [IsOwnerRole]
 
     def get_queryset(self):
         qs = super().get_queryset()
+        branch_param = self.request.query_params.get("branch_id")
+        qs = scope_queryset_by_branch(qs, self.request.user, branch_param)
         month = self.request.query_params.get("month")
         if month and len(month) == 7:
             year_str, month_str = month.split("-")
             qs = qs.filter(date__year=int(year_str), date__month=int(month_str))
+        target_date = self.request.query_params.get("date")
+        if target_date:
+            qs = qs.filter(date=target_date)
         return qs
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        record, created = AttendanceRecord.objects.update_or_create(
-            employee=serializer.validated_data["employee"],
-            date=serializer.validated_data["date"],
-            defaults={
-                "status": serializer.validated_data["status"],
-                "notes": serializer.validated_data.get("notes", ""),
-            },
-        )
+        emp_qs = scope_queryset_by_branch(Employee.objects.all(), request.user)
+        emp = emp_qs.filter(id=serializer.validated_data["employee"].id).first()
+        if not emp:
+            return Response(
+                {"detail": "Employee not found in your branch."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        try:
+            record, created = mark_employee_attendance(
+                employee=emp,
+                target_date=serializer.validated_data["date"],
+                new_status=serializer.validated_data["status"],
+                notes=serializer.validated_data.get("notes", ""),
+                edit_reason=serializer.validated_data.get("edit_reason", ""),
+                marked_by=request.user,
+            )
+        except DjangoValidationError as exc:
+            return Response(
+                {"detail": exc.messages if hasattr(exc, "messages") else str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         out = self.get_serializer(record).data
         return Response(
             out,
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 
+    @action(detail=False, methods=["get"], url_path="daily-sheet")
+    def daily_sheet(self, request):
+        date_str = request.query_params.get("date")
+        today_ist = timezone.now().astimezone(IST).date()
+        target_date = today_ist
+        if date_str:
+            from datetime import datetime as _dt
+
+            try:
+                target_date = _dt.strptime(date_str, "%Y-%m-%d").date()
+            except ValueError:
+                return Response(
+                    {"detail": "Invalid date format. Use YYYY-MM-DD."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        branch_param = request.query_params.get("branch_id")
+        emp_qs = scope_queryset_by_branch(
+            Employee.objects.filter(is_active=True).order_by("name"),
+            request.user,
+            branch_param,
+        )
+        existing_map = {
+            r.employee_id: r
+            for r in AttendanceRecord.objects.select_related("marked_by")
+            .prefetch_related("edit_logs__edited_by")
+            .filter(date=target_date, employee__in=emp_qs)
+        }
+        is_over_24h = (today_ist - target_date).days >= 2
+        rows = []
+        for emp in emp_qs:
+            rec = existing_map.get(emp.id)
+            rec_over_24 = is_over_24h or (
+                rec is not None
+                and rec.created_at is not None
+                and (timezone.now() - rec.created_at).total_seconds() > 86400
+            )
+            rows.append(
+                {
+                    "employee_id": emp.id,
+                    "employee_name": emp.name,
+                    "employee_role": emp.get_role_display(),
+                    "record_id": rec.id if rec else None,
+                    "status": rec.status if rec else None,
+                    "notes": rec.notes if rec else "",
+                    "marked_by_name": actor_label(rec.marked_by) if (rec and rec.marked_by) else None,
+                    "marked_at": rec.marked_at.isoformat() if rec else None,
+                    "requires_edit_reason": rec_over_24,
+                    "edit_logs": (
+                        AttendanceRecordSerializer(rec).data["edit_logs"] if rec else []
+                    ),
+                }
+            )
+        return Response(
+            {
+                "date": target_date.isoformat(),
+                "today_ist": today_ist.isoformat(),
+                "is_over_24h": is_over_24h,
+                "employees": rows,
+            }
+        )
+
+
+class SuperAdminAttendanceViewSet(viewsets.ModelViewSet):
+    """Super Admin live-camera selfie attendance with IST watermark, hash duplicate blocker & GPS check."""
+
+    queryset = SuperAdminAttendance.objects.select_related("user", "branch").all()
+    serializer_class = SuperAdminAttendanceSerializer
+    permission_classes = [IsSuperAdmin]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+    http_method_names = ["get", "post", "delete", "head", "options"]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        user_id = self.request.query_params.get("user_id")
+        if user_id:
+            qs = qs.filter(user_id=int(user_id))
+        date_from = self.request.query_params.get("date_from")
+        date_to = self.request.query_params.get("date_to")
+        if date_from:
+            qs = qs.filter(server_ist_timestamp__date__gte=date_from)
+        if date_to:
+            qs = qs.filter(server_ist_timestamp__date__lte=date_to)
+        return qs
+
+    def perform_destroy(self, instance):
+        instance.soft_delete(self.request.user)
+
+    def create(self, request, *args, **kwargs):
+        image_file = request.FILES.get("selfie")
+        if not image_file:
+            return Response(
+                {"detail": "Live camera selfie image is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        lat_raw = request.data.get("latitude")
+        lng_raw = request.data.get("longitude")
+        lat_val = None
+        lng_val = None
+        if lat_raw not in (None, "", "null", "undefined") and lng_raw not in (None, "", "null", "undefined"):
+            try:
+                from decimal import Decimal as _D
+
+                lat_val = _D(str(lat_raw)).quantize(_D("0.000001"))
+                lng_val = _D(str(lng_raw)).quantize(_D("0.000001"))
+            except Exception:
+                return Response(
+                    {"detail": "Invalid GPS coordinates provided."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        branch_id = request.data.get("branch_id")
+        try:
+            record = submit_super_admin_selfie(
+                user=request.user,
+                image_file=image_file,
+                latitude=lat_val,
+                longitude=lng_val,
+                branch_id=int(branch_id) if branch_id else None,
+                notes=request.data.get("notes", ""),
+            )
+        except DjangoValidationError as exc:
+            return Response(
+                {"detail": exc.messages[0] if hasattr(exc, "messages") else str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(
+            SuperAdminAttendanceSerializer(record).data,
+            status=status.HTTP_201_CREATED,
+        )
+
 
 class SalaryAdvanceViewSet(viewsets.ModelViewSet):
     """Mid-month salary advances (khata draws) recovered on payroll payout."""
 
-    queryset = SalaryAdvance.objects.select_related("employee").all()
+    queryset = SalaryAdvance.objects.select_related("employee", "branch").all()
     serializer_class = SalaryAdvanceSerializer
     permission_classes = [IsOwnerRole]
 
+    def get_queryset(self):
+        return scope_queryset_by_branch(
+            super().get_queryset(),
+            self.request.user,
+            self.request.query_params.get("branch_id"),
+        )
+
+    def perform_create(self, serializer):
+        emp = serializer.validated_data["employee"]
+        serializer.save(branch=emp.branch or get_user_branch(self.request.user))
+
 
 class DamageIncidentViewSet(viewsets.ModelViewSet):
-    """Employee damage incidents with owner approval/waiver and rollover balances."""
+    """Employee damage incidents with owner approval/waiver, rollover balances & Super Admin alert."""
 
-    queryset = DamageIncident.objects.select_related("employee", "job_card").all()
+    queryset = DamageIncident.objects.select_related("employee", "job_card", "branch").all()
     serializer_class = DamageIncidentSerializer
     permission_classes = [IsOwnerRole]
+
+    def get_queryset(self):
+        return scope_queryset_by_branch(
+            super().get_queryset(),
+            self.request.user,
+            self.request.query_params.get("branch_id"),
+        )
+
+    def perform_create(self, serializer):
+        emp = serializer.validated_data["employee"]
+        inc = serializer.save(branch=emp.branch or get_user_branch(self.request.user))
+        dispatch_push_notification(
+            title=f"Damage Logged: {inc.employee.name}",
+            body=f"Rs.{inc.damage_cost} — {inc.description[:80]} (Logged by {actor_label(self.request.user)})",
+            event_type="DAMAGE_LOGGED",
+            url="/",
+            is_alert_or_billing=True,
+        )
+        if inc.job_card:
+            log_job_activity(
+                job_card=inc.job_card,
+                action=JobCardActivityLog.Action.DAMAGE_LOGGED,
+                summary=f"Damage logged on {inc.employee.name} (Rs.{inc.damage_cost})",
+                user=self.request.user,
+            )
 
     @extend_schema(request=None, responses=DamageIncidentSerializer)
     @action(detail=True, methods=["post"], url_path="approve")
@@ -477,20 +760,28 @@ class DamageIncidentViewSet(viewsets.ModelViewSet):
         return Response(DamageIncidentSerializer(incident).data)
 
 
-class PayrollRecordViewSet(viewsets.ReadOnlyModelViewSet):
-    """Monthly payroll generation (with 20% damage cap) and payout execution."""
+class PayrollRecordViewSet(viewsets.ModelViewSet):
+    """Monthly payroll generation (with 20% damage cap), payout execution & soft-delete."""
 
-    queryset = PayrollRecord.objects.select_related("employee").all()
+    queryset = PayrollRecord.objects.select_related("employee", "branch").all()
     serializer_class = PayrollRecordSerializer
     permission_classes = [IsOwnerRole]
+    http_method_names = ["get", "post", "delete", "head", "options"]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = scope_queryset_by_branch(
+            super().get_queryset(),
+            self.request.user,
+            self.request.query_params.get("branch_id"),
+        )
         month = self.request.query_params.get("month")
         if month and len(month) == 7:
             year_str, month_str = month.split("-")
             qs = qs.filter(month__year=int(year_str), month__month=int(month_str))
         return qs
+
+    def perform_destroy(self, instance):
+        instance.soft_delete(self.request.user)
 
     @extend_schema(
         request=PayrollGenerateRequestSerializer,
@@ -500,8 +791,14 @@ class PayrollRecordViewSet(viewsets.ReadOnlyModelViewSet):
     def generate(self, request):
         serializer = PayrollGenerateRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        branch = get_user_branch(request.user)
+        if get_hierarchy_role(request.user) == UserRoleProfile.HierarchyRole.SUPER_ADMIN:
+            b_param = request.query_params.get("branch_id")
+            branch = Branch.objects.filter(id=int(b_param)).first() if (b_param and b_param.isdigit()) else None
         try:
-            records = generate_monthly_payroll(**serializer.validated_data)
+            records = generate_monthly_payroll(
+                **serializer.validated_data, branch=branch
+            )
         except DjangoValidationError as exc:
             return Response(
                 {"detail": exc.messages if hasattr(exc, "messages") else str(exc)},
@@ -524,20 +821,44 @@ class PayrollRecordViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 class ConsumableItemViewSet(viewsets.ModelViewSet):
-    """Chemicals, ceramic vials, PPF rolls, and polishing pads inventory."""
+    """3-Mode Inventory: Staff can log usage/can-open/damaged tools; only Super Admins manage master items & restocks."""
 
-    queryset = ConsumableItem.objects.all()
+    queryset = ConsumableItem.objects.select_related("default_service", "branch").all()
     serializer_class = ConsumableItemSerializer
-    permission_classes = [IsOwnerRole]
     pagination_class = None
 
-    def get_queryset(self):
-        qs = super().get_queryset()
-        if self.request.query_params.get("low_stock") == "true":
-            from django.db.models import F
+    def get_permissions(self):
+        if self.action in {"list", "retrieve", "log_usage", "open_can", "report_damaged"}:
+            return [IsAuthenticated()]
+        return [IsSuperAdmin()]
 
+    def get_queryset(self):
+        qs = scope_queryset_by_branch(
+            super().get_queryset(),
+            self.request.user,
+            self.request.query_params.get("branch_id"),
+        )
+        item_type = self.request.query_params.get("item_type")
+        if item_type:
+            qs = qs.filter(item_type=item_type)
+        if self.request.query_params.get("low_stock") == "true":
             qs = qs.filter(current_stock__lte=F("reorder_threshold"))
         return qs
+
+    def perform_create(self, serializer):
+        branch = serializer.validated_data.get("branch") or get_user_branch(self.request.user) or Branch.objects.filter(is_headquarters=True).first()
+        item = serializer.save(branch=branch)
+        StockMovementLog.objects.create(
+            item=item,
+            change_type=StockMovementLog.ChangeType.IN,
+            quantity_change=item.current_stock,
+            balance_after=item.current_stock,
+            reason="Opening stock registered by Super Admin",
+            performed_by=self.request.user,
+        )
+
+    def perform_destroy(self, instance):
+        instance.soft_delete(self.request.user)
 
     @extend_schema(request=RestockRequestSerializer, responses=ConsumableItemSerializer)
     @action(detail=True, methods=["post"], url_path="restock")
@@ -549,6 +870,8 @@ class ConsumableItemViewSet(viewsets.ModelViewSet):
             updated = restock_consumable(
                 consumable_id=item.id,
                 quantity_added=serializer.validated_data["quantity_added"],
+                reason=serializer.validated_data.get("reason", "Restocked"),
+                user=request.user,
             )
         except DjangoValidationError as exc:
             return Response(
@@ -556,6 +879,66 @@ class ConsumableItemViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         return Response(ConsumableItemSerializer(updated).data)
+
+    @extend_schema(request=AdjustStockRequestSerializer, responses=ConsumableItemSerializer)
+    @action(detail=True, methods=["post"], url_path="adjust")
+    def adjust(self, request, pk=None):
+        item = self.get_object()
+        serializer = AdjustStockRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            updated = adjust_consumable_stock(
+                consumable_id=item.id,
+                new_quantity=serializer.validated_data["new_quantity"],
+                reason=serializer.validated_data["reason"],
+                user=request.user,
+            )
+        except DjangoValidationError as exc:
+            return Response(
+                {"detail": exc.messages if hasattr(exc, "messages") else str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(ConsumableItemSerializer(updated).data)
+
+    @extend_schema(request=OpenCanRequestSerializer, responses={201: StockMovementLogSerializer})
+    @action(detail=True, methods=["post"], url_path="open-can")
+    def open_can(self, request, pk=None):
+        item = self.get_object()
+        serializer = OpenCanRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            log = open_new_chemical_can(
+                consumable_id=item.id,
+                job_card_id=serializer.validated_data.get("job_card_id"),
+                reason=serializer.validated_data.get("reason", "Opened new can"),
+                user=request.user,
+            )
+        except DjangoValidationError as exc:
+            return Response(
+                {"detail": exc.messages if hasattr(exc, "messages") else str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(StockMovementLogSerializer(log).data, status=status.HTTP_201_CREATED)
+
+    @extend_schema(request=ReportDamagedUtensilSerializer, responses={201: StockMovementLogSerializer})
+    @action(detail=True, methods=["post"], url_path="report-damaged")
+    def report_damaged(self, request, pk=None):
+        item = self.get_object()
+        serializer = ReportDamagedUtensilSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            log = report_damaged_utensil(
+                consumable_id=item.id,
+                quantity_damaged=serializer.validated_data["quantity_damaged"],
+                reason=serializer.validated_data["reason"],
+                user=request.user,
+            )
+        except DjangoValidationError as exc:
+            return Response(
+                {"detail": exc.messages if hasattr(exc, "messages") else str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(StockMovementLogSerializer(log).data, status=status.HTTP_201_CREATED)
 
     @extend_schema(
         request=LogConsumableUsageRequestSerializer,
@@ -566,7 +949,10 @@ class ConsumableItemViewSet(viewsets.ModelViewSet):
         serializer = LogConsumableUsageRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
-            usage = log_consumable_usage(**serializer.validated_data)
+            usage = log_consumable_usage(
+                **serializer.validated_data,
+                user=request.user,
+            )
         except DjangoValidationError as exc:
             return Response(
                 {"detail": exc.messages if hasattr(exc, "messages") else str(exc)},
@@ -580,9 +966,41 @@ class ConsumableItemViewSet(viewsets.ModelViewSet):
 class ConsumableUsageViewSet(viewsets.ReadOnlyModelViewSet):
     """Recent consumable usage entries linked to job cards."""
 
-    queryset = ConsumableUsage.objects.select_related("consumable", "job_card").all()
+    queryset = ConsumableUsage.objects.select_related(
+        "consumable", "job_card", "job_card__vehicle", "performed_by"
+    ).all()
     serializer_class = ConsumableUsageSerializer
-    permission_classes = [IsOwnerRole]
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        branch = get_user_branch(self.request.user)
+        if get_hierarchy_role(self.request.user) != UserRoleProfile.HierarchyRole.SUPER_ADMIN and branch:
+            qs = qs.filter(Q(job_card__branch=branch) | Q(job_card__branch__isnull=True))
+        return qs
+
+
+class StockMovementLogViewSet(viewsets.ReadOnlyModelViewSet):
+    """Immutable audit log of every stock IN, USED, DAMAGED, or ADJUSTED event."""
+
+    queryset = StockMovementLog.objects.select_related(
+        "item", "job_card", "job_card__vehicle", "performed_by"
+    ).all()
+    serializer_class = StockMovementLogSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        branch = get_user_branch(self.request.user)
+        if get_hierarchy_role(self.request.user) != UserRoleProfile.HierarchyRole.SUPER_ADMIN and branch:
+            qs = qs.filter(Q(item__branch=branch) | Q(item__branch__isnull=True))
+        item_id = self.request.query_params.get("item_id")
+        if item_id:
+            qs = qs.filter(item_id=int(item_id))
+        change_type = self.request.query_params.get("change_type")
+        if change_type:
+            qs = qs.filter(change_type=change_type)
+        return qs
 
 
 class OfferCampaignViewSet(viewsets.ModelViewSet):
@@ -640,64 +1058,106 @@ class WhatsAppOptOutView(APIView):
 
 
 class ExecutiveAnalyticsView(APIView):
-    """Owner dashboard metrics: revenue split, bay utilization, loyalty liability, churn, and technician productivity."""
+    """Owner dashboard metrics scoped by branch for Franchise Owners, global for Super Admins."""
 
     permission_classes = [IsOwnerRole]
 
     @extend_schema(responses={200: OpenApiTypes.OBJECT})
     def get(self, request):
-        return Response(get_executive_analytics())
+        branch = get_user_branch(request.user)
+        if get_hierarchy_role(request.user) == UserRoleProfile.HierarchyRole.SUPER_ADMIN:
+            b_param = request.query_params.get("branch_id")
+            branch = Branch.objects.filter(id=int(b_param)).first() if (b_param and b_param.isdigit()) else None
+        return Response(get_executive_analytics(branch=branch))
 
 
 class HomeDashboardView(APIView):
-    """Home quick-action pulse counters for shop tablets and desktop."""
+    """Home quick-action pulse counters scoped to active branch."""
 
     @extend_schema(responses={200: OpenApiTypes.OBJECT})
     def get(self, request):
-        return Response(get_home_dashboard_summary())
+        branch = get_user_branch(request.user)
+        if get_hierarchy_role(request.user) == UserRoleProfile.HierarchyRole.SUPER_ADMIN:
+            b_param = request.query_params.get("branch_id")
+            branch = Branch.objects.filter(id=int(b_param)).first() if (b_param and b_param.isdigit()) else None
+        return Response(get_home_dashboard_summary(branch=branch))
 
 
 class EnquiryViewSet(viewsets.ModelViewSet):
-    """Lead & customer inquiry follow-up pipeline."""
+    """Lead & customer inquiry follow-up pipeline (soft-delete protected)."""
 
-    queryset = Enquiry.objects.select_related("converted_job_card").all()
+    queryset = Enquiry.objects.select_related("converted_job_card", "branch").all()
     serializer_class = EnquirySerializer
     permission_classes = [IsOwnerRole]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = scope_queryset_by_branch(
+            super().get_queryset(),
+            self.request.user,
+            self.request.query_params.get("branch_id"),
+        )
         status_filter = self.request.query_params.get("status")
         if status_filter:
             qs = qs.filter(status=status_filter)
         return qs
 
+    def perform_create(self, serializer):
+        serializer.save(branch=get_user_branch(self.request.user))
+
+    def perform_destroy(self, instance):
+        instance.soft_delete(self.request.user)
+
 
 class CashbookTransactionViewSet(viewsets.ModelViewSet):
-    """Daily shop Income & Expense cashbook across Cash, UPI, Card, and Bank."""
+    """Daily shop Income & Expense cashbook (branch-scoped + soft-delete protected)."""
 
-    queryset = CashbookTransaction.objects.select_related("employee", "job_card").all()
+    queryset = CashbookTransaction.objects.select_related("employee", "job_card", "branch").all()
     serializer_class = CashbookTransactionSerializer
     permission_classes = [IsOwnerRole]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = scope_queryset_by_branch(
+            super().get_queryset(),
+            self.request.user,
+            self.request.query_params.get("branch_id"),
+        )
         tx_type = self.request.query_params.get("tx_type")
         if tx_type:
             qs = qs.filter(tx_type=tx_type)
         return qs
 
+    def perform_create(self, serializer):
+        serializer.save(branch=get_user_branch(self.request.user))
+
+    def perform_destroy(self, instance):
+        instance.soft_delete(self.request.user)
+
     @extend_schema(responses={200: OpenApiTypes.OBJECT})
     @action(detail=False, methods=["get"], url_path="summary")
     def summary(self, request):
-        return Response(get_cashbook_summary())
+        branch = get_user_branch(request.user)
+        if get_hierarchy_role(request.user) == UserRoleProfile.HierarchyRole.SUPER_ADMIN:
+            b_param = request.query_params.get("branch_id")
+            branch = Branch.objects.filter(id=int(b_param)).first() if (b_param and b_param.isdigit()) else None
+        return Response(get_cashbook_summary(branch=branch))
 
 
 class EstimateViewSet(viewsets.ModelViewSet):
     """Price estimates / quotations convertible into live Job Cards."""
 
-    queryset = Estimate.objects.select_related("converted_job_card").all()
+    queryset = Estimate.objects.select_related("converted_job_card", "branch").all()
     serializer_class = EstimateSerializer
     permission_classes = [IsOwnerRole]
+
+    def get_queryset(self):
+        return scope_queryset_by_branch(
+            super().get_queryset(),
+            self.request.user,
+            self.request.query_params.get("branch_id"),
+        )
+
+    def perform_destroy(self, instance):
+        instance.soft_delete(self.request.user)
 
     @extend_schema(
         request=EstimateCreateRequestSerializer,
@@ -707,7 +1167,10 @@ class EstimateViewSet(viewsets.ModelViewSet):
         serializer = EstimateCreateRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
-            est = create_estimate(**serializer.validated_data)
+            est = create_estimate(
+                **serializer.validated_data,
+                branch=get_user_branch(request.user),
+            )
         except DjangoValidationError as exc:
             return Response(
                 {"detail": exc.messages if hasattr(exc, "messages") else str(exc)},
@@ -735,9 +1198,9 @@ class EstimateViewSet(viewsets.ModelViewSet):
             )
         job_full = (
             JobCard.objects.select_related(
-                "vehicle", "bay", "assigned_employee", "qc_inspector"
+                "vehicle", "bay", "branch", "assigned_employee", "qc_inspector"
             )
-            .prefetch_related("line_items__service", "photos", "warranties__service")
+            .prefetch_related("line_items__service", "photos", "warranties__service", "activity_logs__performed_by")
             .get(pk=job.pk)
         )
         return Response(JobCardSerializer(job_full).data, status=status.HTTP_201_CREATED)
@@ -747,17 +1210,27 @@ class PickupDropRequestViewSet(viewsets.ModelViewSet):
     """Door-to-door pickup and drop-off vehicle tracking."""
 
     queryset = PickupDropRequest.objects.select_related(
-        "assigned_driver", "job_card"
+        "assigned_driver", "job_card", "branch"
     ).all()
     serializer_class = PickupDropRequestSerializer
     permission_classes = [IsOwnerRole]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = scope_queryset_by_branch(
+            super().get_queryset(),
+            self.request.user,
+            self.request.query_params.get("branch_id"),
+        )
         req_type = self.request.query_params.get("request_type")
         if req_type:
             qs = qs.filter(request_type=req_type)
         return qs
+
+    def perform_create(self, serializer):
+        serializer.save(branch=get_user_branch(self.request.user))
+
+    def perform_destroy(self, instance):
+        instance.soft_delete(self.request.user)
 
     @extend_schema(request=None, responses=PickupDropRequestSerializer)
     @action(detail=True, methods=["post"], url_path="complete")
@@ -776,3 +1249,66 @@ class WarrantyTrackerViewSet(viewsets.ReadOnlyModelViewSet):
     ).order_by("valid_until")
     serializer_class = WarrantyTrackerSerializer
     permission_classes = [IsOwnerRole]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        branch = get_user_branch(self.request.user)
+        if get_hierarchy_role(self.request.user) != UserRoleProfile.HierarchyRole.SUPER_ADMIN and branch:
+            qs = qs.filter(Q(job_card__branch=branch) | Q(job_card__branch__isnull=True))
+        return qs
+
+
+class VapidPublicKeyView(APIView):
+    """Return configured VAPID public key for Super Admin Web Push subscriptions."""
+
+    permission_classes = [IsSuperAdmin]
+
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def get(self, request):
+        key = get_vapid_public_key()
+        return Response({"public_key": key, "configured": bool(key)})
+
+
+class PushSubscriptionViewSet(viewsets.ModelViewSet):
+    """Super Admin browser push subscription CRUD."""
+
+    queryset = PushSubscription.objects.select_related("user").all()
+    serializer_class = PushSubscriptionSerializer
+    permission_classes = [IsSuperAdmin]
+    pagination_class = None
+
+    def get_queryset(self):
+        return super().get_queryset().filter(user=self.request.user)
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        endpoint = serializer.validated_data["endpoint"]
+        sub, created = PushSubscription.objects.update_or_create(
+            endpoint=endpoint,
+            defaults={
+                "user": request.user,
+                "p256dh": serializer.validated_data["p256dh"],
+                "auth": serializer.validated_data["auth"],
+                "device_label": serializer.validated_data.get("device_label", ""),
+                "notification_mode": serializer.validated_data.get(
+                    "notification_mode", PushSubscription.NotificationMode.ALL_STAGES
+                ),
+                "is_active": True,
+            },
+        )
+        return Response(
+            PushSubscriptionSerializer(sub).data,
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+
+class TestPushView(APIView):
+    """Send an immediate test lock-screen push notification to the signed-in Super Admin."""
+
+    permission_classes = [IsSuperAdmin]
+
+    @extend_schema(request=None, responses={200: OpenApiTypes.OBJECT})
+    def post(self, request):
+        result = send_test_push_to_user(request.user)
+        return Response(result)

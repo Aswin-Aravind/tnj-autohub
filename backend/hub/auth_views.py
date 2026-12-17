@@ -9,8 +9,15 @@ from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenRefreshView
 
-from .models import Employee
-from .permissions import IsOwnerRole, get_user_role
+from .models import Branch, Employee, UserRoleProfile
+from .permissions import (
+    IsOwnerRole,
+    IsSuperAdmin,
+    get_hierarchy_role,
+    get_user_branch,
+    get_user_role,
+    scope_queryset_by_branch,
+)
 
 User = get_user_model()
 
@@ -26,11 +33,30 @@ class CreateEmployeeLoginSerializer(serializers.Serializer):
     employee_id = serializers.IntegerField(min_value=1)
     username = serializers.CharField(max_length=150)
     password = serializers.CharField(min_length=4, write_only=True)
+    hierarchy_role = serializers.ChoiceField(
+        choices=UserRoleProfile.HierarchyRole.choices,
+        required=False,
+        default=UserRoleProfile.HierarchyRole.EMPLOYEE,
+    )
+    branch_id = serializers.IntegerField(min_value=1, required=False, allow_null=True)
+
+
+class CreateBranchAccountSerializer(serializers.Serializer):
+    username = serializers.CharField(max_length=150)
+    password = serializers.CharField(min_length=4, write_only=True)
+    full_name = serializers.CharField(max_length=150)
+    hierarchy_role = serializers.ChoiceField(
+        choices=UserRoleProfile.HierarchyRole.choices,
+        default=UserRoleProfile.HierarchyRole.FRANCHISE_OWNER,
+    )
+    branch_id = serializers.IntegerField(min_value=1, required=False, allow_null=True)
 
 
 def _serialize_user_profile(user) -> dict:
     emp = getattr(user, "employee_profile", None)
     role = get_user_role(user)
+    hierarchy_role = get_hierarchy_role(user)
+    branch = get_user_branch(user)
     display_name = (
         emp.name
         if emp
@@ -41,24 +67,25 @@ def _serialize_user_profile(user) -> dict:
         "username": user.username,
         "display_name": display_name,
         "role": role,
+        "hierarchy_role": hierarchy_role,
+        "is_super_admin": hierarchy_role == UserRoleProfile.HierarchyRole.SUPER_ADMIN,
+        "branch_id": branch.id if branch else None,
+        "branch_name": branch.name if branch else "All Branches (HQ + Franchise)",
+        "branch_code": branch.code if branch else "ALL",
         "employee_id": emp.id if emp else None,
-        "employee_role": emp.role if emp else ("OWNER" if role == "OWNER" else "STAFF"),
+        "employee_role": emp.role if emp else (hierarchy_role if role == "OWNER" else "STAFF"),
     }
 
 
 def _issue_unique_jwt_pair(user) -> dict:
     refresh = RefreshToken.for_user(user)
     profile = _serialize_user_profile(user)
-    refresh["role"] = profile["role"]
-    refresh["username"] = profile["username"]
-    refresh["display_name"] = profile["display_name"]
-    refresh["employee_id"] = profile["employee_id"]
+    for k in ("role", "hierarchy_role", "username", "display_name", "employee_id", "branch_id"):
+        refresh[k] = profile[k]
 
     access = refresh.access_token
-    access["role"] = profile["role"]
-    access["username"] = profile["username"]
-    access["display_name"] = profile["display_name"]
-    access["employee_id"] = profile["employee_id"]
+    for k in ("role", "hierarchy_role", "username", "display_name", "employee_id", "branch_id"):
+        access[k] = profile[k]
 
     return {
         "access": str(access),
@@ -69,7 +96,7 @@ def _issue_unique_jwt_pair(user) -> dict:
 
 
 class LoginView(APIView):
-    """Authenticate Owner or Employee and issue unique JWT access & refresh tokens."""
+    """Authenticate Super Admin, Franchise Owner, or Employee with unique JWT tokens."""
 
     permission_classes = [AllowAny]
 
@@ -83,7 +110,6 @@ class LoginView(APIView):
         raw_identifier = serializer.validated_data["username"].strip()
         password = serializer.validated_data["password"]
 
-        # Allow logging in by username OR linked employee phone number
         lookup_username = raw_identifier
         if not User.objects.filter(username=raw_identifier).exists():
             emp = Employee.objects.select_related("user").filter(
@@ -117,7 +143,7 @@ class RefreshJWTView(TokenRefreshView):
 
 
 class MeView(APIView):
-    """Return currently authenticated user profile and role."""
+    """Return currently authenticated user profile, hierarchy role, and branch scope."""
 
     permission_classes = [IsAuthenticated]
 
@@ -127,7 +153,7 @@ class MeView(APIView):
 
 
 class CreateEmployeeLoginView(APIView):
-    """Owner-only endpoint to create or reset login credentials for a shop employee."""
+    """Create or reset login credentials for a branch employee (Super Admin or Branch Franchise Owner)."""
 
     permission_classes = [IsOwnerRole]
 
@@ -139,12 +165,29 @@ class CreateEmployeeLoginView(APIView):
     def post(self, request):
         serializer = CreateEmployeeLoginSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        emp = Employee.objects.filter(id=serializer.validated_data["employee_id"]).first()
+
+        emp_qs = scope_queryset_by_branch(Employee.objects.all(), request.user)
+        emp = emp_qs.filter(id=serializer.validated_data["employee_id"]).first()
         if not emp:
             return Response(
-                {"detail": "Employee not found."},
+                {"detail": "Employee not found in your branch."},
                 status=status.HTTP_404_NOT_FOUND,
             )
+
+        requester_h_role = get_hierarchy_role(request.user)
+        requested_h_role = serializer.validated_data.get(
+            "hierarchy_role", UserRoleProfile.HierarchyRole.EMPLOYEE
+        )
+        # Only Super Admins can assign SUPER_ADMIN or FRANCHISE_OWNER privileges
+        if requester_h_role != UserRoleProfile.HierarchyRole.SUPER_ADMIN:
+            requested_h_role = (
+                UserRoleProfile.HierarchyRole.FRANCHISE_OWNER
+                if emp.role == Employee.Role.MANAGER
+                else UserRoleProfile.HierarchyRole.EMPLOYEE
+            )
+
+        branch_id = serializer.validated_data.get("branch_id") or emp.branch_id
+        branch = Branch.objects.filter(id=branch_id).first() if branch_id else get_user_branch(request.user)
 
         username = serializer.validated_data["username"].strip()
         password = serializer.validated_data["password"]
@@ -169,14 +212,73 @@ class CreateEmployeeLoginView(APIView):
                 username=username,
                 password=password,
                 first_name=emp.name[:150],
-                is_staff=(emp.role == Employee.Role.MANAGER),
+                is_staff=(requested_h_role != UserRoleProfile.HierarchyRole.EMPLOYEE),
+                is_superuser=(requested_h_role == UserRoleProfile.HierarchyRole.SUPER_ADMIN),
             )
             emp.user = user
             emp.save(update_fields=["user"])
 
+        UserRoleProfile.objects.update_or_create(
+            user=user,
+            defaults={"hierarchy_role": requested_h_role, "branch": branch},
+        )
+
         return Response(
             {
                 "detail": f"Login ready for {emp.name} ({username}).",
+                "user": _serialize_user_profile(user),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class CreateBranchAccountView(APIView):
+    """Super Admin-only endpoint to create Franchise Owner or Partner Super Admin accounts."""
+
+    permission_classes = [IsSuperAdmin]
+
+    @extend_schema(
+        request=CreateBranchAccountSerializer,
+        responses={201: OpenApiTypes.OBJECT},
+    )
+    @transaction.atomic
+    def post(self, request):
+        serializer = CreateBranchAccountSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        username = serializer.validated_data["username"].strip()
+        password = serializer.validated_data["password"]
+        full_name = serializer.validated_data["full_name"].strip()
+        hierarchy_role = serializer.validated_data["hierarchy_role"]
+        branch_id = serializer.validated_data.get("branch_id")
+
+        if hierarchy_role == UserRoleProfile.HierarchyRole.FRANCHISE_OWNER and not branch_id:
+            return Response(
+                {"detail": "Select a Branch for a Franchise Owner account."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        branch = Branch.objects.filter(id=branch_id).first() if branch_id else None
+        if User.objects.filter(username=username).exists():
+            return Response(
+                {"detail": "That username is already taken."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = User.objects.create_user(
+            username=username,
+            password=password,
+            first_name=full_name[:150],
+            is_staff=(hierarchy_role != UserRoleProfile.HierarchyRole.EMPLOYEE),
+            is_superuser=(hierarchy_role == UserRoleProfile.HierarchyRole.SUPER_ADMIN),
+        )
+        UserRoleProfile.objects.create(
+            user=user,
+            hierarchy_role=hierarchy_role,
+            branch=None if hierarchy_role == UserRoleProfile.HierarchyRole.SUPER_ADMIN else branch,
+        )
+        return Response(
+            {
+                "detail": f"Account created for {full_name} ({username}).",
                 "user": _serialize_user_profile(user),
             },
             status=status.HTTP_201_CREATED,

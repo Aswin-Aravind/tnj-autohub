@@ -29,12 +29,17 @@ from .models import (
 from .services import get_shop_settings
 
 
-def get_executive_analytics() -> dict:
+def get_executive_analytics(branch=None) -> dict:
     now = timezone.now()
     shop_cfg = get_shop_settings()
     target = shop_cfg.loyalty_target_stamps
 
     active_jobs = JobCard.objects.exclude(status=JobCard.Status.CANCELLED)
+    if branch is not None:
+        if branch.is_headquarters:
+            active_jobs = active_jobs.filter(Q(branch=branch) | Q(branch__isnull=True))
+        else:
+            active_jobs = active_jobs.filter(branch=branch)
     completed_or_paid = active_jobs.filter(
         Q(status=JobCard.Status.DELIVERED) | Q(payment_status=JobCard.PaymentStatus.PAID)
     )
@@ -73,8 +78,14 @@ def get_executive_analytics() -> dict:
     avg_turnaround_mins = round(sum(durations) / len(durations), 1) if durations else 0.0
 
     # Bay utilization snapshot
-    total_bays = Bay.objects.filter(is_active=True).count()
-    busy_bays = Bay.objects.filter(is_active=True, busy_until__gt=now).count()
+    bay_qs = Bay.objects.filter(is_active=True)
+    if branch is not None:
+        if branch.is_headquarters:
+            bay_qs = bay_qs.filter(Q(branch=branch) | Q(branch__isnull=True))
+        else:
+            bay_qs = bay_qs.filter(branch=branch)
+    total_bays = bay_qs.count()
+    busy_bays = bay_qs.filter(busy_until__gt=now).count()
     utilization_pct = round((busy_bays / total_bays) * 100.0, 1) if total_bays else 0.0
 
     # Loyalty redemption liability
@@ -86,7 +97,8 @@ def get_executive_analytics() -> dict:
 
     # Consumables cost percentage
     consumable_cost = Decimal("0.00")
-    for usage in ConsumableUsage.objects.select_related("consumable"):
+    usage_qs = ConsumableUsage.objects.filter(job_card__in=active_jobs).select_related("consumable")
+    for usage in usage_qs:
         consumable_cost += usage.quantity_used * usage.consumable.cost_per_unit
     consumable_cost = consumable_cost.quantize(Decimal("0.01"))
     consumable_cost_pct = (
@@ -94,7 +106,13 @@ def get_executive_analytics() -> dict:
         if gross_revenue > 0
         else 0.0
     )
-    low_stock_count = ConsumableItem.objects.filter(
+    stock_qs = ConsumableItem.objects.all()
+    if branch is not None:
+        if branch.is_headquarters:
+            stock_qs = stock_qs.filter(Q(branch=branch) | Q(branch__isnull=True))
+        else:
+            stock_qs = stock_qs.filter(branch=branch)
+    low_stock_count = stock_qs.filter(
         current_stock__lte=F("reorder_threshold")
     ).count()
 
