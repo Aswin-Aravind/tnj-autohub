@@ -12,6 +12,7 @@ import threading
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
+from django.db import close_old_connections, transaction
 from django.utils import timezone
 from pywebpush import WebPushException, webpush
 
@@ -21,18 +22,36 @@ logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 
 
+def _clean_vapid_key(raw: str) -> str:
+    cleaned = (raw or "").strip().strip('"').strip("'").strip("<>").strip()
+    if "paste_generated" in cleaned.lower():
+        return ""
+    return cleaned
+
+
 def get_vapid_public_key() -> str:
-    return (getattr(settings, "VAPID_PUBLIC_KEY", "") or "").strip()
+    return _clean_vapid_key(getattr(settings, "VAPID_PUBLIC_KEY", ""))
+
+
+def _get_vapid_admin_email() -> str:
+    raw = (
+        getattr(settings, "VAPID_ADMIN_EMAIL", "") or "mailto:owner@tnjautohub.local"
+    ).strip().strip('"').strip("'").strip("<>").strip()
+    if not raw or "your_email" in raw.lower():
+        return "mailto:owner@tnjautohub.local"
+    if not raw.lower().startswith("mailto:"):
+        return f"mailto:{raw}"
+    return raw
 
 
 def _vapid_configured() -> bool:
-    pub = getattr(settings, "VAPID_PUBLIC_KEY", "")
-    priv = getattr(settings, "VAPID_PRIVATE_KEY", "")
+    pub = get_vapid_public_key()
+    priv = _clean_vapid_key(getattr(settings, "VAPID_PRIVATE_KEY", ""))
     return bool(pub and priv)
 
 
-def _send_to_subscription_list(sub_ids: list[int], payload: dict) -> dict:
-    if not sub_ids:
+def _send_to_subscription_list(subs_data: list[dict], payload: dict) -> dict:
+    if not subs_data:
         return {"sent": 0, "removed": 0, "failed": 0, "skipped_reason": "No subscriptions"}
 
     if not _vapid_configured():
@@ -43,20 +62,18 @@ def _send_to_subscription_list(sub_ids: list[int], payload: dict) -> dict:
             "skipped_reason": "VAPID keys not configured in .env",
         }
 
-    priv_key = settings.VAPID_PRIVATE_KEY.strip()
-    admin_email = (
-        getattr(settings, "VAPID_ADMIN_EMAIL", "") or "mailto:owner@tnjautohub.local"
-    ).strip()
+    priv_key = _clean_vapid_key(getattr(settings, "VAPID_PRIVATE_KEY", ""))
+    admin_email = _get_vapid_admin_email()
 
     sent = 0
     removed = 0
     failed = 0
     encoded = json.dumps(payload)
 
-    for sub in PushSubscription.objects.filter(id__in=sub_ids, is_active=True):
+    for sub in subs_data:
         sub_info = {
-            "endpoint": sub.endpoint,
-            "keys": {"p256dh": sub.p256dh, "auth": sub.auth},
+            "endpoint": sub["endpoint"],
+            "keys": {"p256dh": sub["p256dh"], "auth": sub["auth"]},
         }
         try:
             webpush(
@@ -70,15 +87,19 @@ def _send_to_subscription_list(sub_ids: list[int], payload: dict) -> dict:
         except WebPushException as exc:
             status_code = exc.response.status_code if exc.response is not None else None
             if status_code in (404, 410):
-                sub.delete()
-                removed += 1
+                try:
+                    PushSubscription.objects.filter(id=sub["id"]).delete()
+                    removed += 1
+                except Exception:
+                    pass
             else:
                 failed += 1
-                logger.warning("WebPush failed for sub %s: %s", sub.id, exc)
+                logger.warning("WebPush failed for sub %s: %s", sub["id"], exc)
         except Exception as exc:
             failed += 1
-            logger.warning("Unexpected WebPush error for sub %s: %s", sub.id, exc)
+            logger.warning("Unexpected WebPush error for sub %s: %s", sub["id"], exc)
 
+    close_old_connections()
     return {"sent": sent, "removed": removed, "failed": failed}
 
 
@@ -96,7 +117,7 @@ def dispatch_push_notification(
     if not is_alert_or_billing:
         qs = qs.filter(notification_mode=PushSubscription.NotificationMode.ALL_STAGES)
 
-    sub_ids = list(qs.values_list("id", flat=True))
+    subs_data = list(qs.values("id", "endpoint", "p256dh", "auth"))
     ist_str = timezone.now().astimezone(IST).strftime("%I:%M %p IST")
     payload = {
         "title": title,
@@ -107,24 +128,27 @@ def dispatch_push_notification(
     }
 
     if sync:
-        return _send_to_subscription_list(sub_ids, payload)
+        return _send_to_subscription_list(subs_data, payload)
 
-    if not sub_ids or not _vapid_configured():
+    if not subs_data or not _vapid_configured():
         return None
 
-    thread = threading.Thread(
-        target=_send_to_subscription_list,
-        args=(sub_ids, payload),
-        daemon=True,
-    )
-    thread.start()
+    def _spawn():
+        thread = threading.Thread(
+            target=_send_to_subscription_list,
+            args=(subs_data, payload),
+            daemon=True,
+        )
+        thread.start()
+
+    transaction.on_commit(_spawn)
     return None
 
 
 def send_test_push_to_user(user) -> dict:
-    sub_ids = list(
-        PushSubscription.objects.filter(user=user, is_active=True).values_list(
-            "id", flat=True
+    subs_data = list(
+        PushSubscription.objects.filter(user=user, is_active=True).values(
+            "id", "endpoint", "p256dh", "auth"
         )
     )
     ist_str = timezone.now().astimezone(IST).strftime("%d-%b %I:%M %p IST")
@@ -135,7 +159,7 @@ def send_test_push_to_user(user) -> dict:
         "url": "/",
         "timestamp": timezone.now().isoformat(),
     }
-    return _send_to_subscription_list(sub_ids, payload)
+    return _send_to_subscription_list(subs_data, payload)
 
 
 def log_job_activity(

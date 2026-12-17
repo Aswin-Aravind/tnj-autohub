@@ -1081,6 +1081,12 @@ class AuthAndRoleAuthorizationTests(TestCase):
         )
         self.assertEqual(direct_patch.status_code, 400)
 
+    @override_settings(
+        GARAGE_LAT=9.671700,
+        GARAGE_LNG=76.533800,
+        GARAGE_RADIUS_METERS=150.0,
+        GARAGE_STRICT_GPS=False,
+    )
     def test_tamper_proof_attendance_hashes_watermark_and_gps(self):
         from io import BytesIO
         from PIL import Image, ImageDraw
@@ -1193,6 +1199,7 @@ class AuthAndRoleAuthorizationTests(TestCase):
             if att.selfie:
                 att.selfie.delete(save=False)
 
+    @override_settings(VAPID_ADMIN_EMAIL="mailto:test@tnjautohub.local")
     def test_push_subscription_activity_log_branch_and_soft_delete(self):
         from hub.models import Branch, JobCardActivityLog, PushSubscription
 
