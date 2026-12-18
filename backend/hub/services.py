@@ -140,8 +140,9 @@ def recommend_bay_for_services(services: Iterable[ServiceItem], now=None) -> Opt
     return next((b for b in active_bays if b.id == chosen.bay_id), None)
 
 
-def _generate_job_number() -> str:
-    today_prefix = timezone.localdate().strftime("%Y%m%d")
+def _generate_job_number(target_date: Optional[date] = None) -> str:
+    d = target_date or timezone.localdate()
+    today_prefix = d.strftime("%Y%m%d")
     base = f"TNJ-{today_prefix}-"
     existing_count = JobCard.objects.filter(job_number__startswith=base).count() + 1
     candidate = f"{base}{existing_count:04d}"
@@ -195,6 +196,7 @@ def create_job_card_checkin(
     advance_paid: Decimal = Decimal("0.00"),
     extra_discount: Decimal = Decimal("0.00"),
     branch_id: Optional[int] = None,
+    activity_date: Optional[date] = None,
     actor=None,
 ) -> JobCard:
     if not service_ids:
@@ -206,6 +208,17 @@ def create_job_card_checkin(
 
     shop_cfg = get_shop_settings()
     now = timezone.now()
+    target_date = activity_date or timezone.localdate()
+    if activity_date and activity_date != timezone.localdate():
+        from datetime import datetime as _dt
+        from zoneinfo import ZoneInfo
+
+        local_time = timezone.localtime(now).time()
+        checked_in_dt = timezone.make_aware(
+            _dt.combine(activity_date, local_time), ZoneInfo("Asia/Kolkata")
+        )
+    else:
+        checked_in_dt = now
 
     vehicle = Vehicle.objects.select_for_update().filter(
         registration_number=normalized_plate
@@ -326,7 +339,7 @@ def create_job_card_checkin(
 
     job_card = JobCard.objects.create(
         branch=branch,
-        job_number=_generate_job_number(),
+        job_number=_generate_job_number(target_date),
         vehicle=vehicle,
         bay=bay,
         assigned_employee=employee,
@@ -343,6 +356,7 @@ def create_job_card_checkin(
         advance_paid=advance_paid,
         payment_status=payment_status,
         estimated_completion_at=est_completion,
+        checked_in_at=checked_in_dt,
     )
 
     JobCardService.objects.bulk_create(
@@ -369,6 +383,7 @@ def create_job_card_checkin(
         body=f"Checked in by {by_name} — {svc_names}",
         event_type="JOB_CREATED",
         url="/",
+        branch_id=job_card.branch_id,
         is_alert_or_billing=True,
     )
     return job_card
@@ -518,6 +533,7 @@ def transition_job_status(
             body=f"{vehicle.registration_number} moved to {stage_display} — Updated by {by_name}",
             event_type="JOB_READY_DELIVERED",
             url="/",
+            branch_id=job_card.branch_id,
             is_alert_or_billing=True,
         )
     else:
@@ -526,6 +542,7 @@ def transition_job_status(
             body=f"{vehicle.registration_number} moved to {stage_display} — Updated by {by_name}",
             event_type="JOB_STAGE_CHANGED",
             url="/",
+            branch_id=job_card.branch_id,
             is_alert_or_billing=False,
         )
 
@@ -562,6 +579,7 @@ def advance_detailing_stage(
         body=f"{job_card.vehicle.registration_number} moved to {stage_label} — Updated by {by_name}",
         event_type="DETAILING_STAGE",
         url="/",
+        branch_id=job_card.branch_id,
         is_alert_or_billing=False,
     )
     return job_card
@@ -665,6 +683,7 @@ def settle_job_payment(
             body=f"Rs.{job_card.total_amount} collected — Updated by {by_name}",
             event_type="PAYMENT_PAID",
             url="/",
+            branch_id=job_card.branch_id,
             is_alert_or_billing=True,
         )
     return job_card

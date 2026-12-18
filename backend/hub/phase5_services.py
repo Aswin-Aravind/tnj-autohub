@@ -13,7 +13,7 @@ from typing import List, Optional
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Q, Sum
+from django.db.models import Count, F, Q, Sum
 from django.utils import timezone
 
 from .models import (
@@ -142,8 +142,30 @@ def _scope_branch_q(qs, branch: Branch | None):
     return qs.filter(branch=branch)
 
 
-def get_cashbook_summary(branch: Branch | None = None) -> dict:
+def get_cashbook_summary(
+    branch: Branch | None = None,
+    target_date=None,
+    date_from=None,
+    date_to=None,
+) -> dict:
     active_jobs = _scope_branch_q(JobCard.objects.exclude(status=JobCard.Status.CANCELLED), branch)
+    if target_date:
+        active_jobs = active_jobs.filter(
+            Q(delivered_at__date=target_date)
+            | Q(delivered_at__isnull=True, checked_in_at__date=target_date)
+        )
+    else:
+        if date_from:
+            active_jobs = active_jobs.filter(
+                Q(delivered_at__date__gte=date_from)
+                | Q(delivered_at__isnull=True, checked_in_at__date__gte=date_from)
+            )
+        if date_to:
+            active_jobs = active_jobs.filter(
+                Q(delivered_at__date__lte=date_to)
+                | Q(delivered_at__isnull=True, checked_in_at__date__lte=date_to)
+            )
+
     job_agg = active_jobs.aggregate(
         cash=Sum("cash_paid"),
         upi=Sum("upi_paid"),
@@ -156,22 +178,33 @@ def get_cashbook_summary(branch: Branch | None = None) -> dict:
     total_job_income = job_cash + job_upi + job_card
 
     scoped_tx = _scope_branch_q(CashbookTransaction.objects.all(), branch)
+    if target_date:
+        scoped_tx = scoped_tx.filter(tx_date=target_date)
+    else:
+        if date_from:
+            scoped_tx = scoped_tx.filter(tx_date__gte=date_from)
+        if date_to:
+            scoped_tx = scoped_tx.filter(tx_date__lte=date_to)
 
-    def _sum_tx(tx_type: str, method: str) -> Decimal:
-        val = scoped_tx.filter(
-            tx_type=tx_type, payment_method=method
-        ).aggregate(total=Sum("amount"))["total"]
-        return val or Decimal("0.00")
+    # Single grouped query instead of 8 separate aggregate queries
+    grouped = scoped_tx.values("tx_type", "payment_method").annotate(total=Sum("amount"))
+    tx_sums = {
+        (row["tx_type"], row["payment_method"]): (row["total"] or Decimal("0.00"))
+        for row in grouped
+    }
 
-    inc_cash = _sum_tx(CashbookTransaction.TxType.INCOME, CashbookTransaction.PaymentMethod.CASH)
-    inc_upi = _sum_tx(CashbookTransaction.TxType.INCOME, CashbookTransaction.PaymentMethod.UPI)
-    inc_card = _sum_tx(CashbookTransaction.TxType.INCOME, CashbookTransaction.PaymentMethod.CARD)
-    inc_bank = _sum_tx(CashbookTransaction.TxType.INCOME, CashbookTransaction.PaymentMethod.BANK)
+    def _get(tx_type: str, method: str) -> Decimal:
+        return tx_sums.get((tx_type, method), Decimal("0.00"))
 
-    exp_cash = _sum_tx(CashbookTransaction.TxType.EXPENSE, CashbookTransaction.PaymentMethod.CASH)
-    exp_upi = _sum_tx(CashbookTransaction.TxType.EXPENSE, CashbookTransaction.PaymentMethod.UPI)
-    exp_card = _sum_tx(CashbookTransaction.TxType.EXPENSE, CashbookTransaction.PaymentMethod.CARD)
-    exp_bank = _sum_tx(CashbookTransaction.TxType.EXPENSE, CashbookTransaction.PaymentMethod.BANK)
+    inc_cash = _get(CashbookTransaction.TxType.INCOME, CashbookTransaction.PaymentMethod.CASH)
+    inc_upi = _get(CashbookTransaction.TxType.INCOME, CashbookTransaction.PaymentMethod.UPI)
+    inc_card = _get(CashbookTransaction.TxType.INCOME, CashbookTransaction.PaymentMethod.CARD)
+    inc_bank = _get(CashbookTransaction.TxType.INCOME, CashbookTransaction.PaymentMethod.BANK)
+
+    exp_cash = _get(CashbookTransaction.TxType.EXPENSE, CashbookTransaction.PaymentMethod.CASH)
+    exp_upi = _get(CashbookTransaction.TxType.EXPENSE, CashbookTransaction.PaymentMethod.UPI)
+    exp_card = _get(CashbookTransaction.TxType.EXPENSE, CashbookTransaction.PaymentMethod.CARD)
+    exp_bank = _get(CashbookTransaction.TxType.EXPENSE, CashbookTransaction.PaymentMethod.BANK)
 
     cash_bal = (job_cash + inc_cash - exp_cash).quantize(Decimal("0.01"))
     upi_bal = (job_upi + inc_upi - exp_upi).quantize(Decimal("0.01"))
@@ -194,45 +227,85 @@ def get_cashbook_summary(branch: Branch | None = None) -> dict:
     }
 
 
-def get_home_dashboard_summary(branch: Branch | None = None) -> dict:
-    from .models import ConsumableItem
+def get_home_dashboard_summary(branch: Branch | None = None, target_date=None) -> dict:
+    from .models import AttendanceRecord, ConsumableItem, StockMovementLog
 
+    target_date = target_date or timezone.localdate()
     today = timezone.localdate()
+
     non_cancelled = _scope_branch_q(
         JobCard.objects.exclude(status=JobCard.Status.CANCELLED), branch
     )
-    scoped_enquiries = _scope_branch_q(Enquiry.objects.all(), branch)
-    scoped_pickups = _scope_branch_q(PickupDropRequest.objects.all(), branch)
-    scoped_stock = _scope_branch_q(ConsumableItem.objects.all(), branch)
+    job_counts = non_cancelled.aggregate(
+        date_checkins=Count("id", filter=Q(checked_in_at__date=target_date)),
+        date_deliveries=Count(
+            "id", filter=Q(status=JobCard.Status.DELIVERED, delivered_at__date=target_date)
+        ),
+        active_jobs=Count("id", filter=~Q(status=JobCard.Status.DELIVERED)),
+        in_progress_jobs=Count(
+            "id", filter=Q(status__in=[JobCard.Status.IN_BAY, JobCard.Status.FINAL_QC])
+        ),
+        delivered_jobs=Count("id", filter=Q(status=JobCard.Status.DELIVERED)),
+        pending_bills=Count("id", filter=~Q(payment_status=JobCard.PaymentStatus.PAID)),
+    )
 
-    today_jobs = non_cancelled.filter(checked_in_at__date=today).count()
-    active_jobs = non_cancelled.exclude(status=JobCard.Status.DELIVERED).count()
-    in_progress = non_cancelled.filter(
-        status__in=[JobCard.Status.IN_BAY, JobCard.Status.FINAL_QC]
+    scoped_enquiries = _scope_branch_q(Enquiry.objects.all(), branch)
+    enq_counts = scoped_enquiries.aggregate(
+        open_enquiries=Count("id", filter=Q(status__in=[Enquiry.Status.NEW, Enquiry.Status.CONTACTED])),
+        date_enquiries=Count(
+            "id", filter=Q(follow_up_date=target_date) | Q(created_at__date=target_date)
+        ),
+    )
+
+    scoped_pickups = _scope_branch_q(PickupDropRequest.objects.all(), branch)
+    pickup_counts = scoped_pickups.aggregate(
+        pending_pickups=Count(
+            "id",
+            filter=Q(status__in=[PickupDropRequest.Status.SCHEDULED, PickupDropRequest.Status.IN_TRANSIT]),
+        ),
+        date_pickups=Count("id", filter=Q(scheduled_at__date=target_date)),
+    )
+
+    scoped_stock = _scope_branch_q(ConsumableItem.objects.all(), branch)
+    low_stock_count = scoped_stock.filter(current_stock__lte=F("reorder_threshold")).count()
+
+    stock_movements_qs = StockMovementLog.objects.filter(activity_date=target_date)
+    if branch is not None:
+        if branch.is_headquarters:
+            stock_movements_qs = stock_movements_qs.filter(
+                Q(item__branch=branch) | Q(item__branch__isnull=True)
+            )
+        else:
+            stock_movements_qs = stock_movements_qs.filter(item__branch=branch)
+    date_stock_movements = stock_movements_qs.count()
+
+    cash_summary = get_cashbook_summary(branch=branch, target_date=target_date)
+    att_qs = _scope_branch_q(AttendanceRecord.objects.filter(date=target_date), branch)
+    date_attendance_present = att_qs.filter(
+        status__in=[AttendanceRecord.Status.PRESENT, AttendanceRecord.Status.HALF_DAY]
     ).count()
-    delivered_count = non_cancelled.filter(status=JobCard.Status.DELIVERED).count()
-    pending_bills = non_cancelled.exclude(
-        payment_status=JobCard.PaymentStatus.PAID
-    ).count()
-    open_enquiries = scoped_enquiries.filter(
-        status__in=[Enquiry.Status.NEW, Enquiry.Status.CONTACTED]
-    ).count()
-    pending_pickups = scoped_pickups.filter(
-        status__in=[PickupDropRequest.Status.SCHEDULED, PickupDropRequest.Status.IN_TRANSIT]
-    ).count()
+
     active_warranties = WarrantyRecord.objects.filter(
         valid_until__gte=today, job_card__in=non_cancelled
     ).count()
-    low_stock_count = sum(1 for item in scoped_stock if item.is_low_stock)
 
     return {
-        "today_jobs": today_jobs,
-        "active_jobs": active_jobs,
-        "in_progress_jobs": in_progress,
-        "delivered_jobs": delivered_count,
-        "pending_bills": pending_bills,
-        "open_enquiries": open_enquiries,
-        "pending_pickups": pending_pickups,
+        "selected_date": target_date.isoformat(),
+        "today_jobs": job_counts["date_checkins"],
+        "date_checkins": job_counts["date_checkins"],
+        "date_deliveries": job_counts["date_deliveries"],
+        "date_enquiries": enq_counts["date_enquiries"],
+        "date_pickups": pickup_counts["date_pickups"],
+        "date_stock_movements": date_stock_movements,
+        "date_income": cash_summary["total_income"],
+        "date_expense": cash_summary["total_expense"],
+        "date_attendance_present": date_attendance_present,
+        "active_jobs": job_counts["active_jobs"],
+        "in_progress_jobs": job_counts["in_progress_jobs"],
+        "delivered_jobs": job_counts["delivered_jobs"],
+        "pending_bills": job_counts["pending_bills"],
+        "open_enquiries": enq_counts["open_enquiries"],
+        "pending_pickups": pickup_counts["pending_pickups"],
         "active_warranties": active_warranties,
         "low_stock_items": low_stock_count,
         "total_vehicles": Vehicle.objects.count(),

@@ -41,7 +41,11 @@ export async function getBrowserPushSubscription() {
   return reg.pushManager.getSubscription()
 }
 
-export async function enablePhoneAlerts({ notificationMode = 'ALL_STAGES', deviceLabel = '' }) {
+export async function enablePhoneAlerts({
+  notificationMode = 'ALL_STAGES',
+  branchScope = 'HQ_ONLY',
+  deviceLabel = '',
+}) {
   if (!isPushSupported()) {
     throw new Error(
       'Web Push is not supported in this browser. On iPhone Safari: tap Share -> Add to Home Screen first.'
@@ -72,7 +76,7 @@ export async function enablePhoneAlerts({ notificationMode = 'ALL_STAGES', devic
   const jsonSub = sub.toJSON()
   const label =
     deviceLabel.trim() ||
-    (/iPhone|iPad|Android/i.test(navigator.userAgent) ? 'Mobile Phone' : 'Desktop Browser')
+    (/iPhone|iPad|Android/i.test(navigator.userAgent) ? 'Mobile Phone' : 'Desktop / Laptop')
 
   const saved = await apiClient.post('/push/subscriptions/', {
     endpoint: jsonSub.endpoint,
@@ -80,6 +84,7 @@ export async function enablePhoneAlerts({ notificationMode = 'ALL_STAGES', devic
     auth: jsonSub.keys?.auth || '',
     device_label: label,
     notification_mode: notificationMode,
+    branch_scope: branchScope,
   })
   return saved.data
 }

@@ -60,6 +60,7 @@ const ADMIN_TABS = [
 export default function App() {
   const [auth, setAuth] = useState(() => getStoredAuth())
   const [activeTab, setActiveTab] = useState('home')
+  const [visitedTabs, setVisitedTabs] = useState(() => new Set(['home']))
   const [apiStatus, setApiStatus] = useState('checking')
   const [kanbanRefresh, setKanbanRefresh] = useState(0)
   const [leadPrefill, setLeadPrefill] = useState(null)
@@ -102,6 +103,7 @@ export default function App() {
     clearStoredAuth()
     setAuth(null)
     setActiveTab('home')
+    setVisitedTabs(new Set(['home']))
     setAdminDropdownOpen(false)
     setMobileMenuOpen(false)
   }
@@ -119,10 +121,16 @@ export default function App() {
     if (!isOwner && ownerOnlyIds.includes(tabId)) {
       return
     }
+    setVisitedTabs((prev) => {
+      if (prev.has(tabId)) return prev
+      const next = new Set(prev)
+      next.add(tabId)
+      return next
+    })
     setActiveTab(tabId)
     setAdminDropdownOpen(false)
     setMobileMenuOpen(false)
-    window.scrollTo({ top: 0, behavior: 'smooth' })
+    window.scrollTo({ top: 0, behavior: 'auto' })
   }
 
   if (!auth?.access) {
@@ -131,6 +139,7 @@ export default function App() {
         onLoggedIn={(data) => {
           setAuth(data)
           setActiveTab('home')
+          setVisitedTabs(new Set(['home']))
         }}
       />
     )
@@ -184,11 +193,11 @@ export default function App() {
                   : 'Staff'}
             </span>
 
-            {isSuperAdmin && (
+            {isOwner && (
               <button
                 type="button"
                 onClick={() => navigateTo('records')}
-                title="Phone Alerts & Deleted Vault"
+                title="Alerts & Records"
                 className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-semibold text-yellow-400 hover:border-yellow-400"
               >
                 <Bell className="h-3.5 w-3.5" />
@@ -317,48 +326,91 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-7xl px-3 pt-4 pb-24 sm:px-6 md:py-6">
-        {activeTab === 'home' && (
-          <HomeDashboard onNavigate={navigateTo} isOwner={isOwner} />
+        {visitedTabs.has('home') && (
+          <div className={activeTab === 'home' ? 'block' : 'hidden'}>
+            <HomeDashboard onNavigate={navigateTo} isOwner={isOwner} />
+          </div>
         )}
-        {activeTab === 'intake' && (
-          <IntakePanel
-            initialLead={leadPrefill}
-            onJobCreated={() => {
-              setLeadPrefill(null)
-              setKanbanRefresh((n) => n + 1)
-              navigateTo('kanban')
-            }}
-          />
+        {visitedTabs.has('intake') && (
+          <div className={activeTab === 'intake' ? 'block' : 'hidden'}>
+            <IntakePanel
+              initialLead={leadPrefill}
+              onJobCreated={() => {
+                setLeadPrefill(null)
+                setKanbanRefresh((n) => n + 1)
+                navigateTo('kanban')
+              }}
+            />
+          </div>
         )}
-        {activeTab === 'kanban' && <KanbanBoard refreshTrigger={kanbanRefresh} isOwner={isOwner} />}
-        {activeTab === 'payments' && <PaymentsAndCashbookPanel isOwner={isOwner} />}
-        {activeTab === 'inventory' && <InventoryPanel hierarchyRole={hierarchyRole} />}
-        {isOwner && activeTab === 'attendance' && (
-          <AttendancePanel isSuperAdmin={isSuperAdmin} />
+        {visitedTabs.has('kanban') && (
+          <div className={activeTab === 'kanban' ? 'block' : 'hidden'}>
+            <KanbanBoard refreshTrigger={kanbanRefresh} isOwner={isOwner} />
+          </div>
         )}
-        {isOwner && activeTab === 'records' && (
-          <PushAlertsAndArchivePanel isSuperAdmin={isSuperAdmin} />
+        {visitedTabs.has('payments') && (
+          <div className={activeTab === 'payments' ? 'block' : 'hidden'}>
+            <PaymentsAndCashbookPanel isOwner={isOwner} />
+          </div>
         )}
-        {isOwner && activeTab === 'quotes' && (
-          <EstimatesAndPickupsPanel
-            onJobConverted={() => {
-              setKanbanRefresh((n) => n + 1)
-              navigateTo('kanban')
-            }}
-          />
+        {visitedTabs.has('inventory') && (
+          <div className={activeTab === 'inventory' ? 'block' : 'hidden'}>
+            <InventoryPanel hierarchyRole={hierarchyRole} />
+          </div>
         )}
-        {isOwner && activeTab === 'enquiries' && (
-          <EnquiriesPanel
-            onConvertLead={(lead) => {
-              setLeadPrefill(lead)
-              navigateTo('intake')
-            }}
-          />
+        {isOwner && visitedTabs.has('attendance') && (
+          <div className={activeTab === 'attendance' ? 'block' : 'hidden'}>
+            <AttendancePanel isSuperAdmin={isSuperAdmin} isActive={activeTab === 'attendance'} />
+          </div>
         )}
-        {isOwner && activeTab === 'payroll' && <PayrollPanel />}
-        {isOwner && activeTab === 'whatsapp' && <WhatsAppFeed />}
-        {isOwner && activeTab === 'analytics' && <AnalyticsPanel />}
-        {activeTab === 'guide' && <StaffGuidePanel onNavigate={navigateTo} />}
+        {isOwner && visitedTabs.has('records') && (
+          <div className={activeTab === 'records' ? 'block' : 'hidden'}>
+            <PushAlertsAndArchivePanel
+              isSuperAdmin={isSuperAdmin}
+              branchName={auth.user?.branch_name || 'Your Branch'}
+            />
+          </div>
+        )}
+        {isOwner && visitedTabs.has('quotes') && (
+          <div className={activeTab === 'quotes' ? 'block' : 'hidden'}>
+            <EstimatesAndPickupsPanel
+              onJobConverted={() => {
+                setKanbanRefresh((n) => n + 1)
+                navigateTo('kanban')
+              }}
+            />
+          </div>
+        )}
+        {isOwner && visitedTabs.has('enquiries') && (
+          <div className={activeTab === 'enquiries' ? 'block' : 'hidden'}>
+            <EnquiriesPanel
+              onConvertLead={(lead) => {
+                setLeadPrefill(lead)
+                navigateTo('intake')
+              }}
+            />
+          </div>
+        )}
+        {isOwner && visitedTabs.has('payroll') && (
+          <div className={activeTab === 'payroll' ? 'block' : 'hidden'}>
+            <PayrollPanel />
+          </div>
+        )}
+        {isOwner && visitedTabs.has('whatsapp') && (
+          <div className={activeTab === 'whatsapp' ? 'block' : 'hidden'}>
+            <WhatsAppFeed />
+          </div>
+        )}
+        {isOwner && visitedTabs.has('analytics') && (
+          <div className={activeTab === 'analytics' ? 'block' : 'hidden'}>
+            <AnalyticsPanel />
+          </div>
+        )}
+        {visitedTabs.has('guide') && (
+          <div className={activeTab === 'guide' ? 'block' : 'hidden'}>
+            <StaffGuidePanel onNavigate={navigateTo} />
+          </div>
+        )}
       </main>
 
       {/* Mobile Bottom Navigation Bar */}

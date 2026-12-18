@@ -15,6 +15,9 @@ import {
   ZoomIn,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import { cachedGet, getCachedSnapshot, invalidateCache } from '../api/cache'
+import { compressImageFile } from '../utils/imageCompress'
+import { CalendarDateBar } from './TnjCalendar'
 import LoadingSpinner from './LoadingSpinner'
 
 const STAGE_LABELS = {
@@ -35,9 +38,14 @@ const COLUMNS = [
 ]
 
 export default function KanbanBoard({ refreshTrigger, isOwner = false }) {
-  const [jobs, setJobs] = useState([])
-  const [employees, setEmployees] = useState([])
-  const [loading, setLoading] = useState(true)
+  const [dateFilter, setDateFilter] = useState('')
+  const jobsUrl = dateFilter ? `/jobs/?date=${dateFilter}` : '/jobs/'
+  const [jobs, setJobs] = useState(() => {
+    const snap = getCachedSnapshot(jobsUrl)
+    return snap?.results || snap || []
+  })
+  const [employees, setEmployees] = useState(() => getCachedSnapshot('/employees/') || [])
+  const [loading, setLoading] = useState(() => !getCachedSnapshot(jobsUrl))
   const [error, setError] = useState(null)
   const [mobileStage, setMobileStage] = useState('ALL')
 
@@ -63,35 +71,51 @@ export default function KanbanBoard({ refreshTrigger, isOwner = false }) {
   const photoJob = jobs.find((j) => j.id === photoJobId) || null
   const activityJob = jobs.find((j) => j.id === activityJobId) || null
 
-  const loadBoard = async () => {
-    setLoading(true)
+  const loadBoard = async (force = false) => {
+    const cachedJobs = getCachedSnapshot(jobsUrl)
+    if (!cachedJobs) setLoading(true)
     setError(null)
     try {
-      const [jobsRes, empRes] = await Promise.all([
-        apiClient.get('/jobs/'),
-        apiClient.get('/employees/'),
+      const [jobsData, empData] = await Promise.all([
+        cachedGet(jobsUrl, {
+          ttlMs: 12000,
+          force,
+          onUpdate: (fresh) => setJobs(fresh?.results || fresh || []),
+        }),
+        cachedGet('/employees/', {
+          ttlMs: 120000,
+          onUpdate: (fresh) => setEmployees(fresh || []),
+        }),
       ])
-      setJobs(jobsRes.data?.results || jobsRes.data || [])
-      setEmployees(empRes.data || [])
+      setJobs(jobsData?.results || jobsData || [])
+      setEmployees(empData || [])
     } catch {
-      setError('Could not load Job Cards. Make sure Django API is running on :8000.')
+      if (!cachedJobs) {
+        setError('Could not load Job Cards. Check your connection and retry.')
+      }
     } finally {
       setLoading(false)
     }
   }
 
   useEffect(() => {
-    loadBoard()
-  }, [refreshTrigger])
+    loadBoard(refreshTrigger > 0)
+  }, [refreshTrigger, dateFilter])
+
+  const patchJobInState = (updatedJob) => {
+    if (!updatedJob?.id) return
+    setJobs((prev) => prev.map((j) => (j.id === updatedJob.id ? updatedJob : j)))
+    invalidateCache(['/jobs/', '/dashboard/home/', '/cashbook/'])
+  }
 
   const handleTransition = async (job, targetStatus, extraPayload = {}) => {
     setError(null)
     try {
-      await apiClient.post(`/jobs/${job.id}/transition/`, {
+      const res = await apiClient.post(`/jobs/${job.id}/transition/`, {
         target_status: targetStatus,
         ...extraPayload,
       })
-      await loadBoard()
+      patchJobInState(res.data)
     } catch (err) {
       const detail = err.response?.data?.detail
       setError(Array.isArray(detail) ? detail.join(', ') : detail || 'Transition failed.')
@@ -101,10 +125,10 @@ export default function KanbanBoard({ refreshTrigger, isOwner = false }) {
   const handleAdvanceDetailingStage = async (job, targetStage) => {
     setError(null)
     try {
-      await apiClient.post(`/jobs/${job.id}/detailing-stage/`, {
+      const res = await apiClient.post(`/jobs/${job.id}/detailing-stage/`, {
         target_stage: targetStage,
       })
-      await loadBoard()
+      patchJobInState(res.data)
     } catch (err) {
       const detail = err.response?.data?.detail
       setError(Array.isArray(detail) ? detail.join(', ') : detail || 'Stage move failed.')
@@ -123,14 +147,14 @@ export default function KanbanBoard({ refreshTrigger, isOwner = false }) {
     e.preventDefault()
     if (!payJob) return
     try {
-      await apiClient.post(`/jobs/${payJob.id}/settle-payment/`, {
+      const res = await apiClient.post(`/jobs/${payJob.id}/settle-payment/`, {
         cash_paid: cashPaid || '0',
         upi_paid: upiPaid || '0',
         card_paid: cardPaid || '0',
         extra_discount: extraDiscount || '0',
       })
       setPayJob(null)
-      await loadBoard()
+      patchJobInState(res.data)
     } catch (err) {
       const detail = err.response?.data?.detail
       setError(Array.isArray(detail) ? detail.join(', ') : detail || 'Payment settlement failed.')
@@ -148,29 +172,45 @@ export default function KanbanBoard({ refreshTrigger, isOwner = false }) {
     if (!job || files.length === 0) return
     setUploadingStage(stage)
     setPhotoFeedback(null)
-    let uploaded = 0
-    for (const file of files) {
-      const form = new FormData()
-      form.append('image', file)
-      form.append('photo_stage', stage)
-      form.append('panel_label', photoLabel || 'Full Walkaround')
-      if (photoNote.trim()) form.append('notes', photoNote.trim())
-      try {
-        await apiClient.post(`/jobs/${job.id}/photos/`, form, {
-          headers: { 'Content-Type': 'multipart/form-data' },
-        })
-        uploaded += 1
-      } catch {
-        setPhotoFeedback({ type: 'error', text: 'One or more photos failed to upload.' })
-      }
-    }
-    if (uploaded > 0) {
+
+    const uploadedPhotos = []
+    let failed = 0
+    await Promise.all(
+      files.map(async (file) => {
+        try {
+          const compressed = await compressImageFile(file)
+          const form = new FormData()
+          form.append('image', compressed)
+          form.append('photo_stage', stage)
+          form.append('panel_label', photoLabel || 'Full Walkaround')
+          if (photoNote.trim()) form.append('notes', photoNote.trim())
+          const res = await apiClient.post(`/jobs/${job.id}/photos/`, form, {
+            headers: { 'Content-Type': 'multipart/form-data' },
+          })
+          if (res.data) uploadedPhotos.push(res.data)
+        } catch {
+          failed += 1
+        }
+      })
+    )
+
+    if (uploadedPhotos.length > 0) {
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.id === job.id ? { ...j, photos: [...(j.photos || []), ...uploadedPhotos] } : j
+        )
+      )
+      invalidateCache(['/jobs/'])
       setPhotoNote('')
       setPhotoFeedback({
-        type: 'success',
-        text: `Uploaded ${uploaded} ${stage === 'AFTER' ? 'After' : 'Before'} photo(s).`,
+        type: failed > 0 ? 'error' : 'success',
+        text:
+          failed > 0
+            ? `Uploaded ${uploadedPhotos.length} photo(s), ${failed} failed.`
+            : `Uploaded ${uploadedPhotos.length} ${stage === 'AFTER' ? 'After' : 'Before'} photo(s).`,
       })
-      await loadBoard()
+    } else if (failed > 0) {
+      setPhotoFeedback({ type: 'error', text: 'Photo upload failed. Please try again.' })
     }
     setUploadingStage(null)
   }
@@ -178,11 +218,23 @@ export default function KanbanBoard({ refreshTrigger, isOwner = false }) {
   const handleDeletePhoto = async (job, photoId) => {
     if (!window.confirm('Remove this photo from view? (Super Admins can retrieve soft-deleted photos.)')) return
     setPhotoFeedback(null)
+    const prevPhotos = job.photos || []
+    // Optimistic instant removal
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === job.id ? { ...j, photos: (j.photos || []).filter((p) => p.id !== photoId) } : j
+      )
+    )
+    if (previewPhoto?.id === photoId) setPreviewPhoto(null)
+
     try {
       await apiClient.delete(`/jobs/${job.id}/photos/${photoId}/`)
-      if (previewPhoto?.id === photoId) setPreviewPhoto(null)
-      await loadBoard()
+      invalidateCache(['/jobs/'])
     } catch {
+      // Rollback on failure
+      setJobs((prev) =>
+        prev.map((j) => (j.id === job.id ? { ...j, photos: prevPhotos } : j))
+      )
       setPhotoFeedback({ type: 'error', text: 'Failed to remove photo.' })
     }
   }
@@ -190,10 +242,13 @@ export default function KanbanBoard({ refreshTrigger, isOwner = false }) {
   const handleSoftDeleteJob = async (job) => {
     if (!window.confirm(`Archive Job Card ${job.job_number}? (Only Super Admins can restore soft-deleted bills.)`)) return
     setError(null)
+    const prevJobs = jobs
+    setJobs((prev) => prev.filter((j) => j.id !== job.id))
     try {
       await apiClient.delete(`/jobs/${job.id}/`)
-      await loadBoard()
+      invalidateCache(['/jobs/', '/dashboard/home/'])
     } catch {
+      setJobs(prevJobs)
       setError('Could not archive job card.')
     }
   }
@@ -209,13 +264,25 @@ export default function KanbanBoard({ refreshTrigger, isOwner = false }) {
         </div>
         <button
           type="button"
-          onClick={loadBoard}
+          onClick={() => loadBoard(true)}
           className="flex items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-xs font-semibold text-zinc-700 hover:bg-zinc-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           Refresh Board
         </button>
       </div>
+
+      <CalendarDateBar
+        date={dateFilter}
+        onDateChange={setDateFilter}
+        allowAll
+        allLabel="All Live Jobs"
+        subtitle={
+          dateFilter
+            ? `Showing Check-Ins & Deliveries for ${dateFilter}`
+            : 'Showing all shop jobs'
+        }
+      />
 
       {loading && jobs.length === 0 && (
         <LoadingSpinner label="Loading bay board..." />
@@ -296,6 +363,12 @@ export default function KanbanBoard({ refreshTrigger, isOwner = false }) {
                           </p>
                           <p className="text-[11px] text-slate-500">
                             {job.job_number} &bull; {job.vehicle_detail?.owner_name}
+                          </p>
+                          <p className="text-[10px] text-zinc-400">
+                            In: {new Date(job.checked_in_at).toLocaleDateString('en-IN')}
+                            {job.delivered_at
+                              ? ` • Delivered: ${new Date(job.delivered_at).toLocaleDateString('en-IN')}`
+                              : ''}
                           </p>
                         </div>
                         <span

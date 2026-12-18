@@ -12,6 +12,8 @@ import {
   X,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import { cachedGet, getCachedSnapshot, invalidateCache } from '../api/cache'
+import { CalendarDateBar, TnjDatePicker, getTodayIso } from './TnjCalendar'
 import LoadingSpinner from './LoadingSpinner'
 
 const ITEM_CATEGORIES = [
@@ -35,7 +37,9 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
   const [movements, setMovements] = useState([])
   const [lowOnly, setLowOnly] = useState(false)
   const [categoryFilter, setCategoryFilter] = useState('ALL')
-  const [loading, setLoading] = useState(true)
+  const [stockDateFilter, setStockDateFilter] = useState('')
+  const [activityDate, setActivityDate] = useState(() => getTodayIso())
+  const [loading, setLoading] = useState(() => !getCachedSnapshot('/consumables/'))
   const [feedback, setFeedback] = useState(null)
 
   // Super Admin: Add Stock Item form
@@ -64,26 +68,23 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
   const [damageQty, setDamageQty] = useState('1')
   const [damageReason, setDamageReason] = useState('')
 
-  const loadData = async () => {
-    setLoading(true)
+  const loadData = async (force = false) => {
+    const moveUrl = stockDateFilter ? `/stock-movements/?date=${stockDateFilter}` : '/stock-movements/'
+    const cachedItems = getCachedSnapshot('/consumables/')
+    if (!cachedItems && items.length === 0) setLoading(true)
     try {
-      const params = new URLSearchParams()
-      if (lowOnly) params.set('low_stock', 'true')
-      if (categoryFilter !== 'ALL') params.set('item_type', categoryFilter)
-      const q = params.toString() ? `?${params.toString()}` : ''
-
-      const [itemRes, jobRes, svcRes, moveRes] = await Promise.all([
-        apiClient.get(`/consumables/${q}`),
-        apiClient.get('/jobs/'),
-        apiClient.get('/services/'),
-        apiClient.get('/stock-movements/'),
+      const [itemData, jobData, svcData, moveData] = await Promise.all([
+        cachedGet('/consumables/', { ttlMs: 15000, force, onUpdate: (d) => setItems(d?.results || d || []) }),
+        cachedGet('/jobs/', { ttlMs: 15000, force, onUpdate: (d) => setJobs(d?.results || d || []) }),
+        cachedGet('/services/', { ttlMs: 300000, onUpdate: (d) => setServices(d || []) }),
+        cachedGet(moveUrl, { ttlMs: 15000, force, onUpdate: (d) => setMovements(d?.results || d || []) }),
       ])
-      const itemList = itemRes.data?.results || itemRes.data || []
-      const jobList = jobRes.data?.results || jobRes.data || []
+      const itemList = itemData?.results || itemData || []
+      const jobList = jobData?.results || jobData || []
       setItems(itemList)
       setJobs(jobList)
-      setServices(svcRes.data || [])
-      setMovements(moveRes.data?.results || moveRes.data || [])
+      setServices(svcData || [])
+      setMovements(moveData?.results || moveData || [])
 
       const usableItems = itemList.filter((i) => i.item_type !== 'UTENSIL_TOOL')
       if ((!selectedItemId || !usableItems.some((i) => String(i.id) === selectedItemId)) && usableItems[0]) {
@@ -91,15 +92,23 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
       }
       if (!selectedJobId && jobList[0]) setSelectedJobId(String(jobList[0].id))
     } catch {
-      setFeedback({ type: 'error', text: 'Could not load stock items.' })
+      if (!cachedItems) setFeedback({ type: 'error', text: 'Could not load stock items.' })
     } finally {
       setLoading(false)
     }
   }
 
   useEffect(() => {
-    loadData()
-  }, [lowOnly, categoryFilter])
+    loadData(false)
+  }, [stockDateFilter])
+
+  const visibleItems = useMemo(() => {
+    return items.filter((item) => {
+      if (categoryFilter !== 'ALL' && item.item_type !== categoryFilter) return false
+      if (lowOnly && !item.is_low_stock) return false
+      return true
+    })
+  }, [items, categoryFilter, lowOnly])
 
   const consumableOnlyItems = useMemo(
     () => items.filter((i) => i.item_type !== 'UTENSIL_TOOL'),
@@ -128,6 +137,7 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
         current_stock: Number(newStock || 0).toFixed(2),
         reorder_threshold: Number(newReorder || 0).toFixed(2),
         cost_per_unit: Number(newCost || 0).toFixed(2),
+        activity_date: activityDate || getTodayIso(),
       })
       setNewName('')
       setNewSku('')
@@ -137,7 +147,8 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
       setNewCost('')
       setShowAddForm(false)
       setFeedback({ type: 'success', text: `Added "${created.data?.name || 'item'}" to stock.` })
-      await loadData()
+      invalidateCache(['/consumables/', '/stock-movements/', '/dashboard/home/'])
+      loadData(true)
     } catch (err) {
       const detail = err.response?.data
       setFeedback({
@@ -157,9 +168,11 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
       await apiClient.post(`/consumables/${item.id}/restock/`, {
         quantity_added: Number(qty).toFixed(2),
         reason,
+        activity_date: activityDate || getTodayIso(),
       })
       setFeedback({ type: 'success', text: `Restocked ${item.name} (+${qty} ${item.unit}).` })
-      await loadData()
+      invalidateCache(['/consumables/', '/stock-movements/', '/dashboard/home/'])
+      loadData(true)
     } catch (err) {
       setFeedback({ type: 'error', text: err.response?.data?.detail || 'Restock failed.' })
     }
@@ -171,12 +184,14 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
       await apiClient.post(`/consumables/${item.id}/open-can/`, {
         job_card_id: selectedJobId ? Number(selectedJobId) : null,
         reason: `Opened new ${item.can_size > 0 ? `${item.can_size} ${item.unit}` : 'can'} for shop floor`,
+        activity_date: activityDate || getTodayIso(),
       })
       setFeedback({
         type: 'success',
         text: `Logged "Opened New Can" for ${item.name}.`,
       })
-      await loadData()
+      invalidateCache(['/consumables/', '/stock-movements/', '/dashboard/home/'])
+      loadData(true)
     } catch (err) {
       const d = err.response?.data?.detail
       setFeedback({ type: 'error', text: Array.isArray(d) ? d.join(', ') : d || 'Failed.' })
@@ -191,6 +206,7 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
       await apiClient.post(`/consumables/${damageItem.id}/report-damaged/`, {
         quantity_damaged: Number(damageQty).toFixed(2),
         reason: damageReason.trim(),
+        activity_date: activityDate || getTodayIso(),
       })
       setFeedback({
         type: 'success',
@@ -199,7 +215,8 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
       setDamageItem(null)
       setDamageQty('1')
       setDamageReason('')
-      await loadData()
+      invalidateCache(['/consumables/', '/stock-movements/', '/dashboard/home/'])
+      loadData(true)
     } catch (err) {
       const d = err.response?.data?.detail
       setFeedback({ type: 'error', text: Array.isArray(d) ? d.join(', ') : d || 'Failed to update tool count.' })
@@ -213,7 +230,8 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
     try {
       await apiClient.delete(`/consumables/${item.id}/`)
       setFeedback({ type: 'success', text: `Moved "${item.name}" to Soft-Deleted Archive.` })
-      await loadData()
+      invalidateCache(['/consumables/', '/dashboard/home/'])
+      loadData(true)
     } catch {
       setFeedback({ type: 'error', text: 'Could not remove item.' })
     }
@@ -229,11 +247,13 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
         job_card_id: Number(selectedJobId),
         quantity_used: Number(qtyUsed).toFixed(2),
         notes: usageNotes.trim(),
+        activity_date: activityDate || getTodayIso(),
       })
       setQtyUsed('')
       setUsageNotes('')
       setFeedback({ type: 'success', text: 'Material usage logged & deducted from stock.' })
-      await loadData()
+      invalidateCache(['/consumables/', '/stock-movements/', '/dashboard/home/'])
+      loadData(true)
     } catch (err) {
       const detail = err.response?.data?.detail
       setFeedback({
@@ -482,6 +502,12 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
                   className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm"
                 />
               </div>
+              <TnjDatePicker
+                compact
+                label="Opening Date"
+                value={activityDate}
+                onChange={(d) => setActivityDate(d || getTodayIso())}
+              />
               <div className="flex items-end">
                 <button
                   type="submit"
@@ -494,12 +520,12 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
             </form>
           )}
 
-          {loading ? (
+          {loading && items.length === 0 ? (
             <LoadingSpinner label="Loading stock items..." />
-          ) : items.length === 0 ? (
+          ) : visibleItems.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-300 bg-zinc-50 p-6 text-center">
               <p className="text-sm font-medium text-zinc-600">
-                {lowOnly ? 'No low-stock items right now.' : 'No stock items added yet.'}
+                {lowOnly ? 'No low-stock items right now.' : 'No stock items in this category yet.'}
               </p>
               {isSuperAdmin && !lowOnly && !showAddForm && (
                 <button
@@ -513,7 +539,7 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
             </div>
           ) : (
             <div className="space-y-3">
-              {items.map((item) => {
+              {visibleItems.map((item) => {
                 const badge = CATEGORY_BADGE[item.item_type] || CATEGORY_BADGE.CHEMICAL_BULK
                 return (
                   <div
@@ -674,6 +700,11 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               />
             </div>
+            <TnjDatePicker
+              label="Stock Activity Date"
+              value={activityDate}
+              onChange={(d) => setActivityDate(d || getTodayIso())}
+            />
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-600">
                 Note (Optional)
@@ -696,11 +727,18 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
           </form>
 
           {/* Immutable Audit History */}
-          <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-            <h4 className="mb-2.5 flex items-center gap-1.5 text-sm font-bold text-zinc-950">
+          <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            <h4 className="flex items-center gap-1.5 text-sm font-bold text-zinc-950">
               <History className="h-4 w-4 text-yellow-500" />
               Immutable Stock Movement Log
             </h4>
+            <TnjDatePicker
+              compact
+              clearable
+              placeholder="Filter logs by date (All Dates)"
+              value={stockDateFilter}
+              onChange={setStockDateFilter}
+            />
             <div className="max-h-72 space-y-2 overflow-y-auto pr-1 text-xs">
               {movements.length === 0 ? (
                 <p className="text-slate-400">No stock movements logged yet.</p>
@@ -730,7 +768,8 @@ export default function InventoryPanel({ hierarchyRole = 'EMPLOYEE' }) {
                       {m.reason || 'Stock event'}
                     </p>
                     <p className="mt-0.5 text-[10px] text-zinc-400">
-                      By {m.performed_by_name} &bull; {new Date(m.created_at).toLocaleString('en-IN')}
+                      {m.activity_date || new Date(m.created_at).toLocaleDateString('en-IN')} &bull; By{' '}
+                      {m.performed_by_name}
                     </p>
                   </div>
                 ))

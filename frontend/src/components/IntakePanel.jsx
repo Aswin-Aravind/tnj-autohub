@@ -13,6 +13,9 @@ import {
   X,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import { cachedGet, getCachedSnapshot, invalidateCache } from '../api/cache'
+import { compressImageFile } from '../utils/imageCompress'
+import { TnjDatePicker, getTodayIso } from './TnjCalendar'
 import LoadingSpinner from './LoadingSpinner'
 import VehicleSelector, { VEHICLE_CLASSES } from './VehicleSelector'
 import { sanitizePlateInput, validateIndianPlate } from '../utils/plateValidator'
@@ -54,8 +57,9 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
   const [belongingsNotes, setBelongingsNotes] = useState('')
   const [belongingsAck, setBelongingsAck] = useState(false)
   const [advancePaid, setAdvancePaid] = useState('0')
+  const [activityDate, setActivityDate] = useState(() => getTodayIso())
 
-  const [loadingCatalog, setLoadingCatalog] = useState(true)
+  const [loadingCatalog, setLoadingCatalog] = useState(() => !getCachedSnapshot('/services/'))
   const [submitting, setSubmitting] = useState(false)
   const [feedback, setFeedback] = useState(null)
 
@@ -68,23 +72,39 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
   }, [initialLead])
 
   useEffect(() => {
-    setLoadingCatalog(true)
+    const cachedSvcs = getCachedSnapshot('/services/')
+    const cachedBays = getCachedSnapshot('/bays/')
+    const cachedEmps = getCachedSnapshot('/employees/')
+    const cachedCfg = getCachedSnapshot('/settings/')
+    if (cachedSvcs) setServices(cachedSvcs)
+    if (cachedBays) setBays(cachedBays)
+    if (cachedEmps) setEmployees(cachedEmps)
+    if (cachedCfg?.loyalty_target_stamps) setLoyaltyTarget(cachedCfg.loyalty_target_stamps)
+    setLoadingCatalog(!cachedSvcs)
+
     Promise.all([
-      apiClient.get('/services/'),
-      apiClient.get('/bays/'),
-      apiClient.get('/employees/'),
-      apiClient.get('/settings/'),
+      cachedGet('/services/', { ttlMs: 300000, onUpdate: setServices }),
+      cachedGet('/bays/', { ttlMs: 60000, onUpdate: setBays }),
+      cachedGet('/employees/', { ttlMs: 120000, onUpdate: setEmployees }),
+      cachedGet('/settings/', {
+        ttlMs: 300000,
+        onUpdate: (cfg) => {
+          if (cfg?.loyalty_target_stamps) setLoyaltyTarget(cfg.loyalty_target_stamps)
+        },
+      }),
     ])
-      .then(([svcRes, bayRes, empRes, cfgRes]) => {
-        setServices(svcRes.data || [])
-        setBays(bayRes.data || [])
-        setEmployees(empRes.data || [])
-        if (cfgRes.data?.loyalty_target_stamps) {
-          setLoyaltyTarget(cfgRes.data.loyalty_target_stamps)
+      .then(([svcData, bayData, empData, cfgData]) => {
+        setServices(svcData || [])
+        setBays(bayData || [])
+        setEmployees(empData || [])
+        if (cfgData?.loyalty_target_stamps) {
+          setLoyaltyTarget(cfgData.loyalty_target_stamps)
         }
       })
       .catch(() => {
-        setFeedback({ type: 'error', text: 'Failed to load services or bays from API.' })
+        if (!cachedSvcs) {
+          setFeedback({ type: 'error', text: 'Failed to load services or bays from API.' })
+        }
       })
       .finally(() => setLoadingCatalog(false))
   }, [])
@@ -261,23 +281,31 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
         belongings_notes: belongingsNotes.trim(),
         belongings_acknowledged: belongingsAck,
         advance_paid: Number(advancePaid || 0).toFixed(2),
+        activity_date: activityDate || getTodayIso(),
       })
 
       let failedPhotos = 0
-      for (const item of beforePhotos) {
-        const form = new FormData()
-        form.append('image', item.file)
-        form.append('photo_stage', 'BEFORE')
-        form.append('panel_label', item.panelLabel || 'Full Walkaround')
-        try {
-          await apiClient.post(`/jobs/${res.data.id}/photos/`, form, {
-            headers: { 'Content-Type': 'multipart/form-data' },
+      if (beforePhotos.length > 0) {
+        await Promise.all(
+          beforePhotos.map(async (item) => {
+            try {
+              const compressed = await compressImageFile(item.file)
+              const form = new FormData()
+              form.append('image', compressed)
+              form.append('photo_stage', 'BEFORE')
+              form.append('panel_label', item.panelLabel || 'Full Walkaround')
+              await apiClient.post(`/jobs/${res.data.id}/photos/`, form, {
+                headers: { 'Content-Type': 'multipart/form-data' },
+              })
+            } catch {
+              failedPhotos += 1
+            } finally {
+              if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+            }
           })
-        } catch {
-          failedPhotos += 1
-        }
-        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+        )
       }
+      invalidateCache(['/jobs/', '/dashboard/home/', '/bays/'])
 
       const photoNote =
         beforePhotos.length > 0
@@ -755,6 +783,17 @@ export default function IntakePanel({ onJobCreated, initialLead }) {
                   </option>
                 ))}
               </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-zinc-400">
+                Check-In Calendar Date
+              </label>
+              <TnjDatePicker
+                compact
+                value={activityDate}
+                onChange={(d) => setActivityDate(d || getTodayIso())}
+              />
             </div>
 
             <div>

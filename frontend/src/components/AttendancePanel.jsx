@@ -10,6 +10,8 @@ import {
   Users,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import { cachedGet, getCachedSnapshot, invalidateCache } from '../api/cache'
+import { CalendarDateBar, getTodayIso } from './TnjCalendar'
 import LoadingSpinner from './LoadingSpinner'
 
 const STATUS_BUTTONS = [
@@ -19,12 +21,14 @@ const STATUS_BUTTONS = [
   { id: 'UNPAID_LEAVE', label: 'Unpaid Leave', cls: 'bg-rose-600 text-white' },
 ]
 
-export default function AttendancePanel({ isSuperAdmin = false }) {
+export default function AttendancePanel({ isSuperAdmin = false, isActive = true }) {
   const [subTab, setSubTab] = useState('employees')
-  const [selectedDate, setSelectedDate] = useState(() => new Date().toISOString().slice(0, 10))
-  const [sheet, setSheet] = useState(null)
+  const [selectedDate, setSelectedDate] = useState(() => getTodayIso())
+  const [selfieDateFilter, setSelfieDateFilter] = useState('')
+  const sheetUrl = `/attendance/daily-sheet/?date=${selectedDate}`
+  const [sheet, setSheet] = useState(() => getCachedSnapshot(sheetUrl))
   const [remarksByEmp, setRemarksByEmp] = useState({})
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(() => !getCachedSnapshot(sheetUrl))
   const [feedback, setFeedback] = useState(null)
 
   // Live camera selfie state (Super Admins ONLY - no file upload fallback)
@@ -49,44 +53,71 @@ export default function AttendancePanel({ isSuperAdmin = false }) {
 
   useEffect(() => () => stopCamera(), [])
 
-  const loadEmployeeSheet = async () => {
-    setLoading(true)
-    try {
-      const res = await apiClient.get(`/attendance/daily-sheet/?date=${selectedDate}`)
-      setSheet(res.data)
+  useEffect(() => {
+    if (!isActive) stopCamera()
+  }, [isActive])
+
+  const loadEmployeeSheet = async (force = false) => {
+    const snap = getCachedSnapshot(sheetUrl)
+    if (!snap) setLoading(true)
+    else {
+      setSheet(snap)
       const map = {}
-      for (const row of res.data?.employees || []) {
+      for (const row of snap.employees || []) map[row.employee_id] = row.notes || ''
+      setRemarksByEmp(map)
+    }
+    try {
+      const data = await cachedGet(sheetUrl, {
+        ttlMs: 15000,
+        force,
+        onUpdate: (fresh) => {
+          setSheet(fresh)
+          const map = {}
+          for (const row of fresh?.employees || []) map[row.employee_id] = row.notes || ''
+          setRemarksByEmp(map)
+        },
+      })
+      setSheet(data)
+      const map = {}
+      for (const row of data?.employees || []) {
         map[row.employee_id] = row.notes || ''
       }
       setRemarksByEmp(map)
     } catch {
-      setFeedback({ type: 'error', text: 'Could not load employee attendance sheet.' })
+      if (!snap) setFeedback({ type: 'error', text: 'Could not load employee attendance sheet.' })
     } finally {
       setLoading(false)
     }
   }
 
-  const loadPartnerSelfies = async () => {
+  const loadPartnerSelfies = async (force = false) => {
     if (!isSuperAdmin) return
+    const url = selfieDateFilter
+      ? `/super-admin-attendance/?date_from=${selfieDateFilter}&date_to=${selfieDateFilter}`
+      : '/super-admin-attendance/'
     try {
-      const res = await apiClient.get('/super-admin-attendance/')
-      setPartnerSelfies(res.data?.results || res.data || [])
+      const data = await cachedGet(url, {
+        ttlMs: 15000,
+        force,
+        onUpdate: (fresh) => setPartnerSelfies(fresh?.results || fresh || []),
+      })
+      setPartnerSelfies(data?.results || data || [])
     } catch {
       setPartnerSelfies([])
     }
   }
 
   useEffect(() => {
-    loadEmployeeSheet()
+    loadEmployeeSheet(false)
   }, [selectedDate])
 
   useEffect(() => {
     if (subTab === 'partners' && isSuperAdmin) {
-      loadPartnerSelfies()
+      loadPartnerSelfies(false)
     } else {
       stopCamera()
     }
-  }, [subTab, isSuperAdmin])
+  }, [subTab, isSuperAdmin, selfieDateFilter])
 
   const handleMarkEmployee = async (row, statusVal) => {
     setFeedback(null)
@@ -102,20 +133,57 @@ export default function AttendancePanel({ isSuperAdmin = false }) {
       }
     }
 
+    const prevSheet = sheet
+    // Optimistic instant UI update
+    setSheet((curr) =>
+      curr
+        ? {
+            ...curr,
+            employees: curr.employees.map((e) =>
+              e.employee_id === row.employee_id
+                ? { ...e, status: statusVal, notes: remarksByEmp[row.employee_id] || '' }
+                : e
+            ),
+          }
+        : curr
+    )
+
     try {
-      await apiClient.post('/attendance/', {
+      const res = await apiClient.post('/attendance/', {
         employee: row.employee_id,
         date: selectedDate,
         status: statusVal,
         notes: remarksByEmp[row.employee_id] || '',
         edit_reason: editReason.trim(),
       })
+      const saved = res.data
+      setSheet((curr) =>
+        curr
+          ? {
+              ...curr,
+              employees: curr.employees.map((e) =>
+                e.employee_id === row.employee_id
+                  ? {
+                      ...e,
+                      record_id: saved.id,
+                      status: saved.status,
+                      notes: saved.notes,
+                      marked_by_name: saved.marked_by_name,
+                      marked_at: saved.marked_at,
+                      edit_logs: saved.edit_logs || e.edit_logs,
+                    }
+                  : e
+              ),
+            }
+          : curr
+      )
+      invalidateCache(['/attendance/', '/dashboard/home/', '/payroll/'])
       setFeedback({
         type: 'success',
         text: `Marked ${row.employee_name} as ${statusVal.replace('_', ' ')} on ${selectedDate}.`,
       })
-      await loadEmployeeSheet()
     } catch (err) {
+      setSheet(prevSheet)
       const detail = err.response?.data?.detail
       setFeedback({
         type: 'error',
@@ -223,7 +291,8 @@ export default function AttendancePanel({ isSuperAdmin = false }) {
             ? 'Partner attendance verified On-Site with IST timestamp watermark!'
             : `Attendance saved with flag: ${res.data.gps_status_label}.`,
       })
-      await loadPartnerSelfies()
+      setPartnerSelfies((prev) => [res.data, ...prev])
+      invalidateCache(['/super-admin-attendance/'])
     } catch (err) {
       setFeedback({
         type: 'error',
@@ -278,27 +347,24 @@ export default function AttendancePanel({ isSuperAdmin = false }) {
       )}
 
       {subTab === 'employees' ? (
-        <section className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <section className="space-y-4 rounded-xl border border-zinc-200 bg-white p-5 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="flex items-center gap-2 text-lg font-bold text-zinc-950">
                 <UserCheck className="h-5 w-5 text-yellow-500" />
                 Staff Attendance Sheet
               </h2>
               <p className="text-xs text-zinc-500">
-                One-tap attendance marking. Edits older than 24 hours require a logged audit reason.
+                One-tap instant attendance marking. Edits older than 24 hours require a logged audit reason.
               </p>
             </div>
-            <div className="flex items-center gap-2">
-              <label className="text-xs font-bold text-zinc-700">Attendance Date</label>
-              <input
-                type="date"
-                value={selectedDate}
-                onChange={(e) => setSelectedDate(e.target.value)}
-                className="rounded-lg border border-zinc-300 px-3 py-1.5 text-sm"
-              />
-            </div>
           </div>
+
+          <CalendarDateBar
+            date={selectedDate}
+            onDateChange={(d) => setSelectedDate(d || getTodayIso())}
+            allowAll={false}
+          />
 
           {loading ? (
             <LoadingSpinner label="Loading staff attendance..." />
@@ -461,12 +527,19 @@ export default function AttendancePanel({ isSuperAdmin = false }) {
                 </h3>
                 <button
                   type="button"
-                  onClick={loadPartnerSelfies}
+                  onClick={() => loadPartnerSelfies(true)}
                   className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 px-3 py-1 text-xs font-semibold text-zinc-700"
                 >
                   <RefreshCw className="h-3.5 w-3.5" /> Refresh
                 </button>
               </div>
+
+              <CalendarDateBar
+                date={selfieDateFilter}
+                onDateChange={setSelfieDateFilter}
+                allowAll
+                allLabel="All Dates"
+              />
 
               {partnerSelfies.length === 0 ? (
                 <p className="py-8 text-center text-sm text-zinc-400">

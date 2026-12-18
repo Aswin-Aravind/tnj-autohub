@@ -1,17 +1,20 @@
 import { useEffect, useState } from 'react'
 import { ArrowRight, CheckCircle2, FileText, Truck } from 'lucide-react'
 import apiClient from '../api/client'
+import { cachedGet, getCachedSnapshot, invalidateCache } from '../api/cache'
+import { CalendarDateBar, TnjDateTimePicker, getTodayIso } from './TnjCalendar'
 import LoadingSpinner from './LoadingSpinner'
 import VehicleSelector, { VEHICLE_CLASSES } from './VehicleSelector'
 
 export default function EstimatesAndPickupsPanel({ onJobConverted }) {
   const [subTab, setSubTab] = useState('estimates')
-  const [services, setServices] = useState([])
+  const [dateFilter, setDateFilter] = useState('')
+  const [services, setServices] = useState(() => getCachedSnapshot('/services/') || [])
   const [estimates, setEstimates] = useState([])
   const [pickups, setPickups] = useState([])
-  const [employees, setEmployees] = useState([])
+  const [employees, setEmployees] = useState(() => getCachedSnapshot('/employees/') || [])
   const [pickupFilter, setPickupFilter] = useState('ALL')
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(() => !getCachedSnapshot('/services/'))
   const [feedback, setFeedback] = useState(null)
 
   // Estimate form
@@ -30,22 +33,24 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
   const [pkPhone, setPkPhone] = useState('')
   const [pkPlate, setPkPlate] = useState('')
   const [pkAddress, setPkAddress] = useState('')
-  const [pkWhen, setPkWhen] = useState(new Date().toISOString().slice(0, 16))
+  const [pkWhen, setPkWhen] = useState(() => `${getTodayIso()}T10:00`)
   const [pkDriver, setPkDriver] = useState('')
 
-  const loadData = async () => {
-    setLoading(true)
+  const loadData = async (force = false) => {
+    const estUrl = dateFilter ? `/estimates/?date=${dateFilter}` : '/estimates/'
+    const pkUrl = dateFilter ? `/pickups/?date=${dateFilter}` : '/pickups/'
+    if (!getCachedSnapshot('/services/') && services.length === 0) setLoading(true)
     try {
-      const [svcRes, estRes, pkRes, empRes] = await Promise.all([
-        apiClient.get('/services/'),
-        apiClient.get('/estimates/'),
-        apiClient.get('/pickups/'),
-        apiClient.get('/employees/'),
+      const [svcData, estData, pkData, empData] = await Promise.all([
+        cachedGet('/services/', { ttlMs: 300000, onUpdate: setServices }),
+        cachedGet(estUrl, { ttlMs: 15000, force, onUpdate: (d) => setEstimates(d?.results || d || []) }),
+        cachedGet(pkUrl, { ttlMs: 15000, force, onUpdate: (d) => setPickups(d?.results || d || []) }),
+        cachedGet('/employees/', { ttlMs: 120000, onUpdate: setEmployees }),
       ])
-      setServices(svcRes.data || [])
-      setEstimates(estRes.data?.results || estRes.data || [])
-      setPickups(pkRes.data?.results || pkRes.data || [])
-      setEmployees(empRes.data || [])
+      setServices(svcData || [])
+      setEstimates(estData?.results || estData || [])
+      setPickups(pkData?.results || pkData || [])
+      setEmployees(empData || [])
     } catch {
       setFeedback({ type: 'error', text: 'Failed to load estimates and pickups.' })
     } finally {
@@ -54,8 +59,8 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
   }
 
   useEffect(() => {
-    loadData()
-  }, [])
+    loadData(false)
+  }, [dateFilter])
 
   const toggleService = (id) => {
     setEstServices((prev) =>
@@ -92,7 +97,8 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
       setEstServices([])
       setEstDiscount('0')
       setEstNotes('')
-      await loadData()
+      setEstimates((prev) => [res.data, ...prev])
+      invalidateCache(['/estimates/', '/dashboard/home/'])
     } catch (err) {
       setFeedback({
         type: 'error',
@@ -115,7 +121,8 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
         type: 'success',
         text: `Converted ${est.estimate_number} into Job Card ${res.data.job_number}!`,
       })
-      await loadData()
+      invalidateCache(['/estimates/', '/jobs/', '/dashboard/home/'])
+      await loadData(true)
       if (onJobConverted) onJobConverted()
     } catch (err) {
       setFeedback({
@@ -128,7 +135,7 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
   const handleCreatePickup = async (e) => {
     e.preventDefault()
     if (!pkName.trim() || !pkPhone.trim() || !pkPlate.trim() || !pkAddress.trim()) return
-    await apiClient.post('/pickups/', {
+    const res = await apiClient.post('/pickups/', {
       request_type: pkType,
       customer_name: pkName.trim(),
       phone: pkPhone.trim(),
@@ -142,12 +149,14 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
     setPkPlate('')
     setPkAddress('')
     setFeedback({ type: 'success', text: `${pkType} scheduled.` })
-    await loadData()
+    setPickups((prev) => [res.data, ...prev])
+    invalidateCache(['/pickups/', '/dashboard/home/'])
   }
 
   const handleCompletePickup = async (id) => {
+    setPickups((prev) => prev.map((p) => (p.id === id ? { ...p, status: 'COMPLETED' } : p)))
     await apiClient.post(`/pickups/${id}/complete/`)
-    await loadData()
+    invalidateCache(['/pickups/', '/dashboard/home/'])
   }
 
   const visiblePickups = pickups.filter(
@@ -194,6 +203,14 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
           {feedback.text}
         </div>
       )}
+
+      <CalendarDateBar
+        date={dateFilter}
+        onDateChange={setDateFilter}
+        allowAll
+        allLabel="All Dates"
+        subtitle={dateFilter ? `Quotes & Pickups for ${dateFilter}` : 'All Quotes & Pickups'}
+      />
 
       {loading && services.length === 0 ? (
         <LoadingSpinner label="Loading quotes and pickups..." />
@@ -400,11 +417,10 @@ export default function EstimatesAndPickupsPanel({ onJobConverted }) {
               onChange={(e) => setPkAddress(e.target.value)}
               className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
             />
-            <input
-              type="datetime-local"
+            <TnjDateTimePicker
+              label="Scheduled Date & Time"
               value={pkWhen}
-              onChange={(e) => setPkWhen(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              onChange={setPkWhen}
             />
             <select
               value={pkDriver}

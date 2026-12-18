@@ -371,6 +371,7 @@ class JobCheckInRequestSerializer(serializers.Serializer):
         max_digits=10, decimal_places=2, required=False, default=Decimal("0.00")
     )
     branch_id = serializers.IntegerField(min_value=1, required=False, allow_null=True)
+    activity_date = serializers.DateField(required=False, allow_null=True)
 
     def validate_registration_number(self, value: str) -> str:
         try:
@@ -526,6 +527,10 @@ class SuperAdminAttendanceSerializer(serializers.ModelSerializer):
 
 class PushSubscriptionSerializer(serializers.ModelSerializer):
     user_name = serializers.SerializerMethodField()
+    branch_name = serializers.CharField(source="branch.name", read_only=True, default=None)
+    branch_scope_label = serializers.CharField(
+        source="get_branch_scope_display", read_only=True
+    )
 
     class Meta:
         model = PushSubscription
@@ -533,6 +538,10 @@ class PushSubscriptionSerializer(serializers.ModelSerializer):
             "id",
             "user",
             "user_name",
+            "branch",
+            "branch_name",
+            "branch_scope",
+            "branch_scope_label",
             "endpoint",
             "p256dh",
             "auth",
@@ -542,7 +551,16 @@ class PushSubscriptionSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "user", "user_name", "created_at", "updated_at"]
+        read_only_fields = [
+            "id",
+            "user",
+            "user_name",
+            "branch",
+            "branch_name",
+            "branch_scope_label",
+            "created_at",
+            "updated_at",
+        ]
 
     def get_user_name(self, obj: PushSubscription) -> str:
         from .push_services import actor_label
@@ -713,6 +731,7 @@ class StockMovementLogSerializer(serializers.ModelSerializer):
             "job_card",
             "job_number",
             "vehicle_plate",
+            "activity_date",
             "reason",
             "performed_by",
             "performed_by_name",
@@ -745,6 +764,7 @@ class ConsumableUsageSerializer(serializers.ModelSerializer):
             "job_number",
             "vehicle_plate",
             "quantity_used",
+            "activity_date",
             "notes",
             "performed_by_name",
             "logged_at",
@@ -761,6 +781,7 @@ class RestockRequestSerializer(serializers.Serializer):
         max_digits=10, decimal_places=2, min_value=Decimal("0.01")
     )
     reason = serializers.CharField(max_length=255, required=False, allow_blank=True, default="Restocked")
+    activity_date = serializers.DateField(required=False, allow_null=True)
 
 
 class OpenCanRequestSerializer(serializers.Serializer):
@@ -768,6 +789,7 @@ class OpenCanRequestSerializer(serializers.Serializer):
     reason = serializers.CharField(
         max_length=255, required=False, allow_blank=True, default="Opened new can / bottle"
     )
+    activity_date = serializers.DateField(required=False, allow_null=True)
 
 
 class ReportDamagedUtensilSerializer(serializers.Serializer):
@@ -775,6 +797,7 @@ class ReportDamagedUtensilSerializer(serializers.Serializer):
         max_digits=10, decimal_places=2, min_value=Decimal("0.01")
     )
     reason = serializers.CharField(max_length=255)
+    activity_date = serializers.DateField(required=False, allow_null=True)
 
 
 class AdjustStockRequestSerializer(serializers.Serializer):
@@ -782,6 +805,7 @@ class AdjustStockRequestSerializer(serializers.Serializer):
         max_digits=10, decimal_places=2, min_value=Decimal("0.00")
     )
     reason = serializers.CharField(max_length=255)
+    activity_date = serializers.DateField(required=False, allow_null=True)
 
 
 class LogConsumableUsageRequestSerializer(serializers.Serializer):
@@ -791,6 +815,7 @@ class LogConsumableUsageRequestSerializer(serializers.Serializer):
         max_digits=10, decimal_places=2, min_value=Decimal("0.01")
     )
     notes = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
+    activity_date = serializers.DateField(required=False, allow_null=True)
 
 
 class OfferCampaignSerializer(serializers.ModelSerializer):

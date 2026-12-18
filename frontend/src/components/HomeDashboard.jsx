@@ -3,38 +3,51 @@ import {
   AlertTriangle,
   Award,
   BookOpen,
+  CalendarDays,
   Car,
   ClipboardList,
   CreditCard,
   FileText,
+  IndianRupee,
   MessageSquare,
+  Package,
   RefreshCw,
   Truck,
+  UserCheck,
   Wallet,
   Wrench,
 } from 'lucide-react'
-import apiClient from '../api/client'
+import { cachedGet, getCachedSnapshot } from '../api/cache'
 import LoadingSpinner from './LoadingSpinner'
+import { CalendarDateBar, formatDisplayDate, getTodayIso } from './TnjCalendar'
 
 export default function HomeDashboard({ onNavigate, isOwner }) {
-  const [pulse, setPulse] = useState(null)
-  const [loading, setLoading] = useState(true)
+  const [selectedDate, setSelectedDate] = useState(() => getTodayIso())
+  const pulseUrl = `/dashboard/home/?date=${selectedDate}`
+  const [pulse, setPulse] = useState(() => getCachedSnapshot(pulseUrl))
+  const [loading, setLoading] = useState(!pulse)
 
-  const loadPulse = async () => {
-    setLoading(true)
+  const loadPulse = async (force = false) => {
+    const snap = getCachedSnapshot(pulseUrl)
+    if (!snap) setLoading(true)
+    else setPulse(snap)
     try {
-      const res = await apiClient.get('/dashboard/home/')
-      setPulse(res.data)
+      const data = await cachedGet(pulseUrl, {
+        ttlMs: 15000,
+        force,
+        onUpdate: (fresh) => setPulse(fresh),
+      })
+      setPulse(data)
     } catch {
-      setPulse(null)
+      if (!snap) setPulse(null)
     } finally {
       setLoading(false)
     }
   }
 
   useEffect(() => {
-    loadPulse()
-  }, [])
+    loadPulse(false)
+  }, [selectedDate])
 
   const quickActions = isOwner
     ? [
@@ -140,13 +153,21 @@ export default function HomeDashboard({ onNavigate, isOwner }) {
         </div>
         <button
           type="button"
-          onClick={loadPulse}
+          onClick={() => loadPulse(true)}
           className="inline-flex w-fit items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-zinc-200 hover:border-yellow-400 hover:text-yellow-400 sm:px-3.5 sm:py-2"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           Refresh
         </button>
       </div>
+
+      {/* White + Logo-Themed Activity Calendar Bar */}
+      <CalendarDateBar
+        date={selectedDate}
+        onDateChange={(d) => setSelectedDate(d || getTodayIso())}
+        allowAll={false}
+        subtitle="Viewing shop activity for selected date"
+      />
 
       {/* 2x2 Quick Actions on mobile, 4-col on desktop */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4 lg:gap-4">
@@ -170,116 +191,125 @@ export default function HomeDashboard({ onNavigate, isOwner }) {
         )}
       </div>
 
-      {/* Live Shop Pulse Counters */}
+      {/* Calendar Activity Breakdown for Selected Date */}
       <section className="space-y-2.5 sm:space-y-3">
-        <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500">
-          Shop Pulse Today
-        </h3>
+        <div className="flex items-center justify-between">
+          <h3 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-zinc-600">
+            <CalendarDays className="h-4 w-4 text-yellow-500" />
+            Calendar Activity &bull; {formatDisplayDate(selectedDate)}
+          </h3>
+        </div>
         {loading && !pulse ? (
-          <LoadingSpinner label="Loading today's shop status..." />
+          <LoadingSpinner label="Loading shop status..." />
         ) : pulse ? (
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <button
-              type="button"
-              onClick={() => onNavigate('kanban')}
-              className="rounded-xl border border-zinc-200 bg-white p-3.5 text-left shadow-xs transition hover:border-yellow-400 sm:p-4"
-            >
-              <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500 sm:text-xs">
-                <span>Active in Shop</span>
-                <ClipboardList className="h-4 w-4 text-zinc-900" />
-              </div>
-              <p className="mt-1.5 text-xl font-extrabold text-zinc-950 sm:mt-2 sm:text-2xl">
-                {pulse.active_jobs}
-              </p>
-              <p className="mt-1 text-[11px] text-zinc-500 sm:text-xs">
-                {pulse.today_jobs} today &bull; {pulse.in_progress_jobs} in bay
-              </p>
-            </button>
+          <>
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <button
+                type="button"
+                onClick={() => onNavigate('kanban')}
+                className="rounded-xl border border-zinc-200 bg-white p-3.5 text-left shadow-xs transition hover:border-yellow-400 sm:p-4"
+              >
+                <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500 sm:text-xs">
+                  <span>Check-Ins / Delivered</span>
+                  <Car className="h-4 w-4 text-zinc-900" />
+                </div>
+                <p className="mt-1.5 text-xl font-extrabold text-zinc-950 sm:mt-2 sm:text-2xl">
+                  {pulse.date_checkins ?? pulse.today_jobs} / {pulse.date_deliveries ?? 0}
+                </p>
+                <p className="mt-1 text-[11px] text-zinc-500 sm:text-xs">
+                  {pulse.active_jobs} live in shop &bull; {pulse.in_progress_jobs} in bay
+                </p>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => onNavigate('payments')}
-              className="rounded-xl border border-zinc-200 bg-white p-3.5 text-left shadow-xs transition hover:border-yellow-400 sm:p-4"
-            >
-              <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500 sm:text-xs">
-                <span>Pending Bills</span>
-                <Wallet className="h-4 w-4 text-yellow-600" />
-              </div>
-              <p className="mt-1.5 text-xl font-extrabold text-zinc-950 sm:mt-2 sm:text-2xl">
-                {pulse.pending_bills}
-              </p>
-              <p className="mt-1 text-[11px] text-zinc-500 sm:text-xs">
-                {pulse.delivered_jobs} delivered
-              </p>
-            </button>
+              {isOwner ? (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('payments')}
+                  className="rounded-xl border border-zinc-200 bg-white p-3.5 text-left shadow-xs transition hover:border-yellow-400 sm:p-4"
+                >
+                  <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500 sm:text-xs">
+                    <span>Income / Expense</span>
+                    <IndianRupee className="h-4 w-4 text-emerald-600" />
+                  </div>
+                  <p className="mt-1.5 text-lg font-extrabold text-zinc-950 sm:mt-2 sm:text-xl">
+                    &#8377;{Number(pulse.date_income || 0).toLocaleString('en-IN')} /{' '}
+                    <span className="text-rose-600">
+                      &#8377;{Number(pulse.date_expense || 0).toLocaleString('en-IN')}
+                    </span>
+                  </p>
+                  <p className="mt-1 text-[11px] text-zinc-500 sm:text-xs">
+                    {pulse.pending_bills} unpaid bills overall
+                  </p>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('payments')}
+                  className="rounded-xl border border-zinc-200 bg-white p-3.5 text-left shadow-xs transition hover:border-yellow-400 sm:p-4"
+                >
+                  <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500 sm:text-xs">
+                    <span>Pending Bills</span>
+                    <Wallet className="h-4 w-4 text-yellow-600" />
+                  </div>
+                  <p className="mt-1.5 text-xl font-extrabold text-zinc-950 sm:mt-2 sm:text-2xl">
+                    {pulse.pending_bills}
+                  </p>
+                  <p className="mt-1 text-[11px] text-zinc-500 sm:text-xs">
+                    {pulse.delivered_jobs} delivered overall
+                  </p>
+                </button>
+              )}
 
-            {isOwner ? (
-              <>
+              <button
+                type="button"
+                onClick={() => onNavigate('inventory')}
+                className="rounded-xl border border-zinc-200 bg-white p-3.5 text-left shadow-xs transition hover:border-yellow-400 sm:p-4"
+              >
+                <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500 sm:text-xs">
+                  <span>Stock Moves</span>
+                  <Package className="h-4 w-4 text-yellow-600" />
+                </div>
+                <p className="mt-1.5 text-xl font-extrabold text-zinc-950 sm:mt-2 sm:text-2xl">
+                  {pulse.date_stock_movements ?? 0}
+                </p>
+                <p className="mt-1 text-[11px] text-zinc-500 sm:text-xs">
+                  {pulse.low_stock_items} low-stock alerts
+                </p>
+              </button>
+
+              {isOwner ? (
                 <button
                   type="button"
                   onClick={() => onNavigate('enquiries')}
                   className="rounded-xl border border-zinc-200 bg-white p-3.5 text-left shadow-xs transition hover:border-yellow-400 sm:p-4"
                 >
                   <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500 sm:text-xs">
-                    <span>Leads / Pickups</span>
+                    <span>Leads &amp; Pickups</span>
                     <MessageSquare className="h-4 w-4 text-zinc-900" />
                   </div>
                   <p className="mt-1.5 text-xl font-extrabold text-zinc-950 sm:mt-2 sm:text-2xl">
-                    {pulse.open_enquiries} / {pulse.pending_pickups}
+                    {pulse.date_enquiries ?? 0} / {pulse.date_pickups ?? 0}
                   </p>
                   <p className="mt-1 text-[11px] text-zinc-500 sm:text-xs">
-                    {pulse.open_enquiries} leads &bull; {pulse.pending_pickups} pickups
+                    {pulse.open_enquiries} open leads &bull; {pulse.date_attendance_present ?? 0} staff present
                   </p>
                 </button>
-
-                <button
-                  type="button"
-                  onClick={() => onNavigate('analytics')}
-                  className="rounded-xl border border-zinc-200 bg-white p-3.5 text-left shadow-xs transition hover:border-yellow-400 sm:p-4"
-                >
-                  <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500 sm:text-xs">
-                    <span>Vehicles</span>
-                    <Car className="h-4 w-4 text-yellow-600" />
-                  </div>
-                  <p className="mt-1.5 text-xl font-extrabold text-zinc-950 sm:mt-2 sm:text-2xl">
-                    {pulse.total_vehicles}
-                  </p>
-                  <p className="mt-1 flex items-center gap-1 text-[11px] text-zinc-500 sm:text-xs">
-                    <Award className="h-3.5 w-3.5 text-yellow-600" />
-                    {pulse.active_warranties} warranties
-                  </p>
-                </button>
-              </>
-            ) : (
-              <>
+              ) : (
                 <div className="rounded-xl border border-zinc-200 bg-white p-3.5 shadow-xs sm:p-4">
                   <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500 sm:text-xs">
-                    <span>Today&apos;s Check-Ins</span>
-                    <Car className="h-4 w-4 text-zinc-900" />
+                    <span>Staff Present</span>
+                    <UserCheck className="h-4 w-4 text-yellow-600" />
                   </div>
                   <p className="mt-1.5 text-xl font-extrabold text-zinc-950 sm:mt-2 sm:text-2xl">
-                    {pulse.today_jobs}
+                    {pulse.date_attendance_present ?? 0}
                   </p>
                   <p className="mt-1 text-[11px] text-zinc-500 sm:text-xs">
-                    Vehicles arrived today
+                    {pulse.total_vehicles} saved vehicles
                   </p>
                 </div>
-
-                <div className="rounded-xl border border-zinc-200 bg-white p-3.5 shadow-xs sm:p-4">
-                  <div className="flex items-center justify-between text-[11px] font-medium text-zinc-500 sm:text-xs">
-                    <span>Saved Vehicles</span>
-                    <Award className="h-4 w-4 text-yellow-600" />
-                  </div>
-                  <p className="mt-1.5 text-xl font-extrabold text-zinc-950 sm:mt-2 sm:text-2xl">
-                    {pulse.total_vehicles}
-                  </p>
-                  <p className="mt-1 text-[11px] text-zinc-500 sm:text-xs">
-                    With 5+1 stamp cards
-                  </p>
-                </div>
-              </>
-            )}
-          </div>
+              )}
+            </div>
+          </>
         ) : null}
       </section>
 

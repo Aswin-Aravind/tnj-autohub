@@ -24,6 +24,9 @@ export function setStoredAuth(payload) {
 
 export function clearStoredAuth() {
   localStorage.removeItem(AUTH_STORAGE_KEY)
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('tnj:cache-clear'))
+  }
 }
 
 const apiClient = axios.create({

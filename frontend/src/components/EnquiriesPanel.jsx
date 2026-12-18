@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { ArrowRight, MessageSquarePlus } from 'lucide-react'
 import apiClient from '../api/client'
+import { cachedGet, getCachedSnapshot, invalidateCache } from '../api/cache'
+import { CalendarDateBar, TnjDatePicker } from './TnjCalendar'
 import LoadingSpinner from './LoadingSpinner'
 
 const STATUS_FILTERS = ['ALL', 'NEW', 'CONTACTED', 'CONVERTED', 'LOST']
@@ -8,6 +10,7 @@ const STATUS_FILTERS = ['ALL', 'NEW', 'CONTACTED', 'CONVERTED', 'LOST']
 export default function EnquiriesPanel({ onConvertLead }) {
   const [enquiries, setEnquiries] = useState([])
   const [filter, setFilter] = useState('ALL')
+  const [dateFilter, setDateFilter] = useState('')
   const [loading, setLoading] = useState(true)
 
   const [customerName, setCustomerName] = useState('')
@@ -18,27 +21,36 @@ export default function EnquiriesPanel({ onConvertLead }) {
   const [notes, setNotes] = useState('')
   const [feedback, setFeedback] = useState(null)
 
-  const loadEnquiries = async () => {
-    setLoading(true)
+  const loadEnquiries = async (force = false) => {
+    const p = new URLSearchParams()
+    if (filter !== 'ALL') p.set('status', filter)
+    if (dateFilter) p.set('date', dateFilter)
+    const qs = p.toString() ? `?${p.toString()}` : ''
+    const url = `/enquiries/${qs}`
+    const snap = getCachedSnapshot(url)
+    if (!snap && enquiries.length === 0) setLoading(true)
     try {
-      const url = filter === 'ALL' ? '/enquiries/' : `/enquiries/?status=${filter}`
-      const res = await apiClient.get(url)
-      setEnquiries(res.data?.results || res.data || [])
+      const data = await cachedGet(url, {
+        ttlMs: 15000,
+        force,
+        onUpdate: (d) => setEnquiries(d?.results || d || []),
+      })
+      setEnquiries(data?.results || data || [])
     } catch {
-      setFeedback({ type: 'error', text: 'Could not load enquiries.' })
+      if (!snap) setFeedback({ type: 'error', text: 'Could not load enquiries.' })
     } finally {
       setLoading(false)
     }
   }
 
   useEffect(() => {
-    loadEnquiries()
-  }, [filter])
+    loadEnquiries(false)
+  }, [filter, dateFilter])
 
   const handleCreate = async (e) => {
     e.preventDefault()
     if (!customerName.trim() || !phone.trim() || !service.trim()) return
-    await apiClient.post('/enquiries/', {
+    const res = await apiClient.post('/enquiries/', {
       customer_name: customerName.trim(),
       phone: phone.trim(),
       vehicle_plate: plate.trim().toUpperCase(),
@@ -51,12 +63,14 @@ export default function EnquiriesPanel({ onConvertLead }) {
     setPlate('')
     setNotes('')
     setFeedback({ type: 'success', text: 'Lead saved for follow-up.' })
-    await loadEnquiries()
+    setEnquiries((prev) => [res.data, ...prev])
+    invalidateCache(['/enquiries/', '/dashboard/home/'])
   }
 
   const updateStatus = async (id, nextStatus) => {
+    setEnquiries((prev) => prev.map((e) => (e.id === id ? { ...e, status: nextStatus } : e)))
     await apiClient.patch(`/enquiries/${id}/`, { status: nextStatus })
-    await loadEnquiries()
+    invalidateCache(['/enquiries/', '/dashboard/home/'])
   }
 
   return (
@@ -102,15 +116,13 @@ export default function EnquiriesPanel({ onConvertLead }) {
           onChange={(e) => setService(e.target.value)}
           className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
         />
-        <div>
-          <label className="mb-1 block text-xs text-slate-500">Follow-Up Date</label>
-          <input
-            type="date"
-            value={followUp}
-            onChange={(e) => setFollowUp(e.target.value)}
-            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-          />
-        </div>
+        <TnjDatePicker
+          label="Follow-Up Date"
+          clearable
+          placeholder="Select follow-up date"
+          value={followUp}
+          onChange={setFollowUp}
+        />
         <textarea
           rows={2}
           placeholder="Notes..."
@@ -127,6 +139,13 @@ export default function EnquiriesPanel({ onConvertLead }) {
       </form>
 
       <div className="space-y-4 lg:col-span-2">
+        <CalendarDateBar
+          date={dateFilter}
+          onDateChange={setDateFilter}
+          allowAll
+          allLabel="All Leads"
+          subtitle={dateFilter ? `Leads created or due on ${dateFilter}` : 'All customer leads'}
+        />
         <div className="flex flex-wrap gap-2">
           {STATUS_FILTERS.map((st) => (
             <button

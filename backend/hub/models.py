@@ -377,9 +377,9 @@ class JobCard(SoftDeleteMixin):
         max_length=15, choices=PaymentStatus.choices, default=PaymentStatus.PENDING
     )
     estimated_completion_at = models.DateTimeField(null=True, blank=True)
-    checked_in_at = models.DateTimeField(auto_now_add=True)
+    checked_in_at = models.DateTimeField(default=timezone.now, db_index=True)
     completed_at = models.DateTimeField(null=True, blank=True)
-    delivered_at = models.DateTimeField(null=True, blank=True)
+    delivered_at = models.DateTimeField(null=True, blank=True, db_index=True)
 
     class Meta:
         ordering = ["-checked_in_at"]
@@ -728,6 +728,7 @@ class StockMovementLog(models.Model):
         blank=True,
         related_name="stock_movements",
     )
+    activity_date = models.DateField(default=timezone.localdate, db_index=True)
     reason = models.CharField(max_length=255, blank=True)
     performed_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -739,7 +740,7 @@ class StockMovementLog(models.Model):
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
 
     class Meta:
-        ordering = ["-created_at"]
+        ordering = ["-activity_date", "-created_at"]
 
     def __str__(self):
         return f"[{self.change_type}] {self.item.name} ({self.quantity_change})"
@@ -757,6 +758,7 @@ class ConsumableUsage(models.Model):
     quantity_used = models.DecimalField(
         max_digits=10, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))]
     )
+    activity_date = models.DateField(default=timezone.localdate, db_index=True)
     notes = models.CharField(max_length=255, blank=True)
     performed_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -765,7 +767,7 @@ class ConsumableUsage(models.Model):
         blank=True,
         related_name="consumable_usages",
     )
-    logged_at = models.DateTimeField(auto_now_add=True)
+    logged_at = models.DateTimeField(auto_now_add=True, db_index=True)
 
     def __str__(self):
         return f"{self.job_card.job_number}: {self.quantity_used} {self.consumable.unit} {self.consumable.name}"
@@ -880,7 +882,7 @@ class Enquiry(SoftDeleteMixin):
     status = models.CharField(
         max_length=15, choices=Status.choices, default=Status.NEW, db_index=True
     )
-    follow_up_date = models.DateField(null=True, blank=True)
+    follow_up_date = models.DateField(null=True, blank=True, db_index=True)
     converted_job_card = models.ForeignKey(
         JobCard,
         on_delete=models.SET_NULL,
@@ -1044,7 +1046,7 @@ class PickupDropRequest(SoftDeleteMixin):
     phone = models.CharField(max_length=15)
     registration_number = models.CharField(max_length=20)
     address = models.CharField(max_length=255)
-    scheduled_at = models.DateTimeField()
+    scheduled_at = models.DateTimeField(db_index=True)
     assigned_driver = models.ForeignKey(
         Employee,
         on_delete=models.SET_NULL,
@@ -1070,7 +1072,7 @@ class PickupDropRequest(SoftDeleteMixin):
 
 
 class PushSubscription(models.Model):
-    """Browser Web Push subscription for Super Admins (lock-screen alerts without SMS)."""
+    """Browser Web Push subscription for Super Admins & Franchise Owners (multi-device, branch-scoped)."""
 
     class NotificationMode(models.TextChoices):
         ALL_STAGES = "ALL_STAGES", "All Job Stages & Alerts"
@@ -1079,10 +1081,27 @@ class PushSubscription(models.Model):
             "Check-In, Billing & Exception Alerts Only",
         )
 
+    class BranchScope(models.TextChoices):
+        HQ_ONLY = "HQ_ONLY", "HQ Activities Only (Default)"
+        ALL_BRANCHES = "ALL_BRANCHES", "All Branches (HQ + Franchises)"
+        ASSIGNED_BRANCH = "ASSIGNED_BRANCH", "My Assigned Branch Only"
+
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.CASCADE,
         related_name="push_subscriptions",
+    )
+    branch = models.ForeignKey(
+        Branch,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="push_subscriptions",
+    )
+    branch_scope = models.CharField(
+        max_length=20,
+        choices=BranchScope.choices,
+        default=BranchScope.HQ_ONLY,
     )
     endpoint = models.URLField(max_length=500, unique=True)
     p256dh = models.CharField(max_length=255)

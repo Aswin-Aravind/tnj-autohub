@@ -9,11 +9,14 @@ import {
   X,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import { cachedGet, getCachedSnapshot, invalidateCache } from '../api/cache'
+import { CalendarDateBar, TnjDatePicker, getTodayIso } from './TnjCalendar'
 import LoadingSpinner from './LoadingSpinner'
 
 export default function PaymentsAndCashbookPanel({ isOwner = true }) {
   const [subTab, setSubTab] = useState('payments')
   const [payFilter, setPayFilter] = useState('ALL')
+  const [dateFilter, setDateFilter] = useState('')
   const [jobs, setJobs] = useState([])
   const [summary, setSummary] = useState(null)
   const [transactions, setTransactions] = useState([])
@@ -27,26 +30,43 @@ export default function PaymentsAndCashbookPanel({ isOwner = true }) {
   const [category, setCategory] = useState('UTILITIES')
   const [amount, setAmount] = useState('')
   const [description, setDescription] = useState('')
-  const [txDate, setTxDate] = useState(new Date().toISOString().slice(0, 10))
+  const [txDate, setTxDate] = useState(() => getTodayIso())
   const [feedback, setFeedback] = useState(null)
 
-  const loadAll = async () => {
-    setLoading(true)
+  const buildQuery = (extra = {}) => {
+    const p = new URLSearchParams()
+    if (dateFilter) p.set('date', dateFilter)
+    for (const [k, v] of Object.entries(extra)) {
+      if (v) p.set(k, v)
+    }
+    const qs = p.toString()
+    return qs ? `?${qs}` : ''
+  }
+
+  const loadAll = async (force = false) => {
+    const jobsUrl = `/jobs/${buildQuery({ payment_status: payFilter === 'ALL' ? '' : payFilter })}`
+    const sumUrl = `/cashbook/summary/${buildQuery()}`
+    const txUrl = `/cashbook/${buildQuery()}`
+
+    const snapJobs = getCachedSnapshot(jobsUrl)
+    if (!snapJobs && jobs.length === 0) setLoading(true)
     try {
-      const jobsUrl =
-        payFilter === 'ALL' ? '/jobs/' : `/jobs/?payment_status=${payFilter}`
       if (isOwner) {
-        const [jobRes, sumRes, txRes] = await Promise.all([
-          apiClient.get(jobsUrl),
-          apiClient.get('/cashbook/summary/'),
-          apiClient.get('/cashbook/'),
+        const [jobData, sumData, txData] = await Promise.all([
+          cachedGet(jobsUrl, { ttlMs: 12000, force, onUpdate: (d) => setJobs(d?.results || d || []) }),
+          cachedGet(sumUrl, { ttlMs: 12000, force, onUpdate: setSummary }),
+          cachedGet(txUrl, { ttlMs: 12000, force, onUpdate: (d) => setTransactions(d?.results || d || []) }),
         ])
-        setJobs(jobRes.data?.results || jobRes.data || [])
-        setSummary(sumRes.data)
-        setTransactions(txRes.data?.results || txRes.data || [])
+        setJobs(jobData?.results || jobData || [])
+        setSummary(sumData)
+        setTransactions(txData?.results || txData || [])
       } else {
-        const jobRes = await apiClient.get(jobsUrl)
-        setJobs(jobRes.data?.results || jobRes.data || [])
+        const jobData = await cachedGet(jobsUrl, {
+          ttlMs: 12000,
+          force,
+          onUpdate: (d) => setJobs(d?.results || d || []),
+        })
+        setJobs(jobData?.results || jobData || [])
       }
     } catch {
       setFeedback({ type: 'error', text: 'Could not load payments.' })
@@ -56,26 +76,30 @@ export default function PaymentsAndCashbookPanel({ isOwner = true }) {
   }
 
   useEffect(() => {
-    loadAll()
-  }, [payFilter, isOwner])
+    loadAll(false)
+  }, [payFilter, isOwner, dateFilter])
 
   const handleAddTx = async (e) => {
     e.preventDefault()
     if (!amount || !description.trim()) return
     setFeedback(null)
-    await apiClient.post('/cashbook/', {
+    const res = await apiClient.post('/cashbook/', {
       tx_type: txType,
       account_type: accountType,
       payment_method: method,
       category,
       amount: Number(amount).toFixed(2),
       description: description.trim(),
-      tx_date: txDate,
+      tx_date: txDate || getTodayIso(),
     })
     setAmount('')
     setDescription('')
     setFeedback({ type: 'success', text: `${txType} entry saved to Cashbook.` })
-    await loadAll()
+    if (!dateFilter || dateFilter === (txDate || getTodayIso())) {
+      setTransactions((prev) => [res.data, ...prev])
+    }
+    invalidateCache(['/cashbook/', '/dashboard/home/'])
+    loadAll(true)
   }
 
   return (
@@ -112,6 +136,18 @@ export default function PaymentsAndCashbookPanel({ isOwner = true }) {
       {loading && jobs.length === 0 && (
         <LoadingSpinner label="Loading bills and payments..." />
       )}
+
+      <CalendarDateBar
+        date={dateFilter}
+        onDateChange={setDateFilter}
+        allowAll
+        allLabel="All Dates"
+        subtitle={
+          dateFilter
+            ? `Filtering bills & cashbook for ${dateFilter}`
+            : 'Showing all-time cashbook & bills'
+        }
+      />
 
       {feedback && (
         <div
@@ -347,11 +383,10 @@ export default function PaymentsAndCashbookPanel({ isOwner = true }) {
                 onChange={(e) => setDescription(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               />
-              <input
-                type="date"
+              <TnjDatePicker
+                label="Entry Date"
                 value={txDate}
-                onChange={(e) => setTxDate(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                onChange={(d) => setTxDate(d || getTodayIso())}
               />
               <button
                 type="submit"

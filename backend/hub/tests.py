@@ -1202,6 +1202,7 @@ class AuthAndRoleAuthorizationTests(TestCase):
     @override_settings(VAPID_ADMIN_EMAIL="mailto:test@tnjautohub.local")
     def test_push_subscription_activity_log_branch_and_soft_delete(self):
         from hub.models import Branch, JobCardActivityLog, PushSubscription
+        from hub.push_services import _get_eligible_subscriptions
 
         owner_token = self.client.post(
             "/api/auth/login/",
@@ -1214,7 +1215,10 @@ class AuthAndRoleAuthorizationTests(TestCase):
             format="json",
         ).json()["access"]
 
-        # 1. Push Subscription CRUD (Super Admin only)
+        hq = Branch.objects.get(code="AYM-HQ")
+        ktm = Branch.objects.get(code="KTM-01")
+
+        # 1. Super Admin can register multiple devices; defaults to HQ_ONLY
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {owner_token}")
         sub_res = self.client.post(
             "/api/push/subscriptions/",
@@ -1229,13 +1233,29 @@ class AuthAndRoleAuthorizationTests(TestCase):
         )
         self.assertEqual(sub_res.status_code, 201)
         sub_id = sub_res.json()["id"]
-        self.assertEqual(PushSubscription.objects.count(), 1)
+        self.assertEqual(sub_res.json()["branch_scope"], "HQ_ONLY")
+
+        # Multi-device support: second device on Desktop
+        sub2_res = self.client.post(
+            "/api/push/subscriptions/",
+            {
+                "endpoint": "https://fcm.googleapis.com/fcm/send/demo-device-desktop",
+                "p256dh": "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7Dk=",
+                "auth": "tBHItJI5svbpez7KI4CCXg==",
+                "device_label": "Partner Laptop",
+                "notification_mode": "ALL_STAGES",
+                "branch_scope": "ALL_BRANCHES",
+            },
+            format="json",
+        )
+        self.assertEqual(sub2_res.status_code, 201)
+        self.assertEqual(sub2_res.json()["branch_scope"], "ALL_BRANCHES")
+        self.assertEqual(PushSubscription.objects.count(), 2)
         self.assertEqual(self.client.get("/api/push/subscriptions/").status_code, 200)
         self.assertEqual(self.client.post("/api/push/test/").status_code, 200)
 
         # 2. JobCard Activity Timeline & Soft Delete -> Restore
         wash_svc = ServiceItem.objects.get(code="full-body-washing")
-        hq = Branch.objects.get(code="AYM-HQ")
         job_res = self.client.post(
             "/api/jobs/",
             {
@@ -1260,8 +1280,44 @@ class AuthAndRoleAuthorizationTests(TestCase):
         self.assertEqual(del_res.status_code, 204)
         self.assertEqual(self.client.get(f"/api/jobs/{job_id}/").status_code, 404)
 
-        # 3. Franchise Owner cannot see HQ jobs, deleted vault, or push subscriptions
+        # 3. Franchise Owner gets notifications locked to KTM-01 ONLY, and cannot access HQ or Vault
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {franchise_token}")
+        fr_sub = self.client.post(
+            "/api/push/subscriptions/",
+            {
+                "endpoint": "https://fcm.googleapis.com/fcm/send/ktm-owner-phone",
+                "p256dh": "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7Dk=",
+                "auth": "tBHItJI5svbpez7KI4CCXg==",
+                "device_label": "KTM Franchise Phone",
+                "notification_mode": "ALL_STAGES",
+                "branch_scope": "ALL_BRANCHES",
+            },
+            format="json",
+        )
+        self.assertEqual(fr_sub.status_code, 201)
+        # Backend enforces ASSIGNED_BRANCH (ignores spoofed ALL_BRANCHES)
+        self.assertEqual(fr_sub.json()["branch_scope"], "ASSIGNED_BRANCH")
+        self.assertEqual(fr_sub.json()["branch"], ktm.id)
+
+        # Verify branch push routing:
+        # HQ event reaches BOTH Super Admin devices (HQ_ONLY & ALL_BRANCHES), NOT Franchise Owner
+        hq_targets = {
+            s["endpoint"]
+            for s in _get_eligible_subscriptions(is_alert_or_billing=True, branch_id=hq.id)
+        }
+        self.assertIn("https://fcm.googleapis.com/fcm/send/demo-device-1", hq_targets)
+        self.assertIn("https://fcm.googleapis.com/fcm/send/demo-device-desktop", hq_targets)
+        self.assertNotIn("https://fcm.googleapis.com/fcm/send/ktm-owner-phone", hq_targets)
+
+        # KTM Franchise event reaches ALL_BRANCHES Super Admin + KTM Franchise Owner, NOT HQ_ONLY Super Admin
+        ktm_targets = {
+            s["endpoint"]
+            for s in _get_eligible_subscriptions(is_alert_or_billing=True, branch_id=ktm.id)
+        }
+        self.assertNotIn("https://fcm.googleapis.com/fcm/send/demo-device-1", ktm_targets)
+        self.assertIn("https://fcm.googleapis.com/fcm/send/demo-device-desktop", ktm_targets)
+        self.assertIn("https://fcm.googleapis.com/fcm/send/ktm-owner-phone", ktm_targets)
+
         self.assertEqual(
             self.client.get("/api/records/archive/?only_deleted=true").status_code, 403
         )
@@ -1273,7 +1329,6 @@ class AuthAndRoleAuthorizationTests(TestCase):
             ).status_code,
             403,
         )
-        self.assertEqual(self.client.get("/api/push/subscriptions/").status_code, 403)
         self.assertEqual(self.client.get("/api/jobs/").json()["count"], 0)
 
         # 4. Super Admin sees soft-deleted item in Vault and restores it
@@ -1289,7 +1344,104 @@ class AuthAndRoleAuthorizationTests(TestCase):
         self.assertEqual(restore_res.status_code, 200)
         self.assertEqual(self.client.get(f"/api/jobs/{job_id}/").status_code, 200)
 
-        # Clean up push subscription
+        # Clean up push subscriptions
         self.assertEqual(
             self.client.delete(f"/api/push/subscriptions/{sub_id}/").status_code, 204
         )
+        self.assertEqual(
+            self.client.delete(f"/api/push/subscriptions/{sub2_res.json()['id']}/").status_code, 204
+        )
+
+    def test_calendar_based_activity_filtering_and_summary(self):
+        """Verify calendar date filtering across check-in, enquiries, stock movements, cashbook & home pulse."""
+        owner_login = self.client.post(
+            "/api/auth/login/",
+            {"username": "owner", "password": "owner123"},
+            format="json",
+        ).json()
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {owner_login['access']}")
+
+        svc = ServiceItem.objects.get(code="full-body-washing")
+        target_day = "2026-12-10"
+        other_day = "2026-12-11"
+
+        # 1. Calendar-dated check-in
+        j_res = self.client.post(
+            "/api/jobs/",
+            {
+                "registration_number": "KL36C1210",
+                "owner_name": "Calendar Test",
+                "whatsapp_number": "9847123123",
+                "vehicle_class": "HATCHBACK",
+                "service_ids": [svc.id],
+                "advance_paid": "200.00",
+                "activity_date": target_day,
+            },
+            format="json",
+        )
+        self.assertEqual(j_res.status_code, 201)
+        job_id = j_res.json()["id"]
+        self.assertTrue(j_res.json()["job_number"].startswith("TNJ-20261210-"))
+
+        self.assertEqual(self.client.get(f"/api/jobs/?date={target_day}").json()["count"], 1)
+        self.assertEqual(self.client.get(f"/api/jobs/?date={other_day}").json()["count"], 0)
+
+        # 2. Enquiry date filter
+        self.client.post(
+            "/api/enquiries/",
+            {
+                "customer_name": "Lead Calendar",
+                "phone": "9847000999",
+                "interested_service": "PPF",
+                "follow_up_date": target_day,
+            },
+            format="json",
+        )
+        self.assertEqual(self.client.get(f"/api/enquiries/?date={target_day}").json()["count"], 1)
+
+        # 3. Stock restock + usage with explicit activity_date
+        item = ConsumableItem.objects.first()
+        self.client.post(
+            f"/api/consumables/{item.id}/restock/",
+            {"quantity_added": "50.00", "reason": "Calendar Delivery", "activity_date": target_day},
+            format="json",
+        )
+        self.client.post(
+            "/api/consumables/log-usage/",
+            {
+                "consumable_id": item.id,
+                "job_card_id": job_id,
+                "quantity_used": "5.00",
+                "notes": "Calendar wash",
+                "activity_date": target_day,
+            },
+            format="json",
+        )
+        moves_target = self.client.get(f"/api/stock-movements/?date={target_day}").json()
+        moves_other = self.client.get(f"/api/stock-movements/?date={other_day}").json()
+        self.assertGreaterEqual(moves_target["count"], 2)
+        self.assertEqual(moves_other["count"], 0)
+
+        # 4. Cashbook & Home Dashboard summary for selected calendar date
+        self.client.post(
+            "/api/cashbook/",
+            {
+                "tx_type": "EXPENSE",
+                "account_type": "GENERAL",
+                "payment_method": "CASH",
+                "category": "UTILITIES",
+                "amount": "150.00",
+                "description": "Shop electricity",
+                "tx_date": target_day,
+            },
+            format="json",
+        )
+        cb_sum = self.client.get(f"/api/cashbook/summary/?date={target_day}").json()
+        self.assertEqual(Decimal(str(cb_sum["total_expense"])), Decimal("150.00"))
+        self.assertEqual(Decimal(str(cb_sum["total_job_income"])), Decimal("200.00"))
+
+        pulse = self.client.get(f"/api/dashboard/home/?date={target_day}").json()
+        self.assertEqual(pulse["selected_date"], target_day)
+        self.assertEqual(pulse["date_checkins"], 1)
+        self.assertGreaterEqual(pulse["date_stock_movements"], 2)
+        self.assertEqual(Decimal(str(pulse["date_expense"])), Decimal("150.00"))

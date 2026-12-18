@@ -10,20 +10,16 @@ import {
   XCircle,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import { cachedGet, getCachedSnapshot, invalidateCache } from '../api/cache'
+import { TnjDatePicker, TnjMonthPicker, getCurrentMonthIso, getTodayIso } from './TnjCalendar'
 import LoadingSpinner from './LoadingSpinner'
 
-function currentYearMonth() {
-  const now = new Date()
-  const m = String(now.getMonth() + 1).padStart(2, '0')
-  return `${now.getFullYear()}-${m}`
-}
-
 export default function PayrollPanel() {
-  const [monthStr, setMonthStr] = useState(currentYearMonth())
+  const [monthStr, setMonthStr] = useState(() => getCurrentMonthIso())
   const [workingDays, setWorkingDays] = useState(26)
   const [capPercent, setCapPercent] = useState('20.00')
 
-  const [employees, setEmployees] = useState([])
+  const [employees, setEmployees] = useState(() => getCachedSnapshot('/employees/') || [])
   const [payrolls, setPayrolls] = useState([])
   const [damages, setDamages] = useState([])
   const [advances, setAdvances] = useState([])
@@ -31,7 +27,7 @@ export default function PayrollPanel() {
 
   // Forms
   const [attEmp, setAttEmp] = useState('')
-  const [attDate, setAttDate] = useState(new Date().toISOString().slice(0, 10))
+  const [attDate, setAttDate] = useState(() => getTodayIso())
   const [attStatus, setAttStatus] = useState('PAID_LEAVE')
 
   const [advEmp, setAdvEmp] = useState('')
@@ -43,7 +39,7 @@ export default function PayrollPanel() {
   const [dmgDesc, setDmgDesc] = useState('')
 
   const [feedback, setFeedback] = useState(null)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(() => !getCachedSnapshot('/employees/'))
   const [busy, setBusy] = useState(false)
 
   // Create staff login form
@@ -51,30 +47,29 @@ export default function PayrollPanel() {
   const [loginUsername, setLoginUsername] = useState('')
   const [loginPassword, setLoginPassword] = useState('')
 
-  const loadAll = async () => {
-    setLoading(true)
+  const loadAll = async (force = false) => {
+    if (!getCachedSnapshot('/employees/') && employees.length === 0) setLoading(true)
     try {
-      const [empRes, payRes, dmgRes, advRes, attRes, cfgRes] = await Promise.all([
-        apiClient.get('/employees/'),
-        apiClient.get(`/payroll/?month=${monthStr}`),
-        apiClient.get('/damages/'),
-        apiClient.get('/advances/'),
-        apiClient.get(`/attendance/?month=${monthStr}`),
-        apiClient.get('/settings/'),
+      const [emps, payData, dmgData, advData, attData, cfgData] = await Promise.all([
+        cachedGet('/employees/', { ttlMs: 120000, force, onUpdate: setEmployees }),
+        cachedGet(`/payroll/?month=${monthStr}`, { ttlMs: 15000, force, onUpdate: (d) => setPayrolls(d?.results || d || []) }),
+        cachedGet('/damages/', { ttlMs: 15000, force, onUpdate: (d) => setDamages(d?.results || d || []) }),
+        cachedGet('/advances/', { ttlMs: 15000, force, onUpdate: (d) => setAdvances(d?.results || d || []) }),
+        cachedGet(`/attendance/?month=${monthStr}`, { ttlMs: 15000, force, onUpdate: (d) => setAttendance(d?.results || d || []) }),
+        cachedGet('/settings/', { ttlMs: 300000 }),
       ])
-      const emps = empRes.data || []
-      setEmployees(emps)
+      setEmployees(emps || [])
       if (!attEmp && emps[0]) setAttEmp(String(emps[0].id))
       if (!advEmp && emps[0]) setAdvEmp(String(emps[0].id))
       if (!dmgEmp && emps[0]) setDmgEmp(String(emps[0].id))
       if (!loginEmpId && emps[0]) setLoginEmpId(String(emps[0].id))
 
-      setPayrolls(payRes.data?.results || payRes.data || [])
-      setDamages(dmgRes.data?.results || dmgRes.data || [])
-      setAdvances(advRes.data?.results || advRes.data || [])
-      setAttendance(attRes.data?.results || attRes.data || [])
-      if (cfgRes.data?.damage_deduction_cap_percent) {
-        setCapPercent(cfgRes.data.damage_deduction_cap_percent)
+      setPayrolls(payData?.results || payData || [])
+      setDamages(dmgData?.results || dmgData || [])
+      setAdvances(advData?.results || advData || [])
+      setAttendance(attData?.results || attData || [])
+      if (cfgData?.damage_deduction_cap_percent) {
+        setCapPercent(cfgData.damage_deduction_cap_percent)
       }
     } catch {
       setFeedback({ type: 'error', text: 'Failed to load payroll data.' })
@@ -84,7 +79,7 @@ export default function PayrollPanel() {
   }
 
   useEffect(() => {
-    loadAll()
+    loadAll(false)
   }, [monthStr])
 
   const handleGeneratePayroll = async () => {
@@ -101,7 +96,8 @@ export default function PayrollPanel() {
         type: 'success',
         text: `Calculated monthly payroll for ${monthStr} (damage deduction capped at ${capPercent}%).`,
       })
-      await loadAll()
+      invalidateCache(['/payroll/'])
+      await loadAll(true)
     } catch {
       setFeedback({ type: 'error', text: 'Could not generate monthly payroll.' })
     } finally {
@@ -117,7 +113,8 @@ export default function PayrollPanel() {
         type: 'success',
         text: 'Salary marked Paid! Damage rollover balances updated & WhatsApp payslip queued.',
       })
-      await loadAll()
+      invalidateCache(['/payroll/', '/damages/', '/advances/'])
+      await loadAll(true)
     } catch (err) {
       setFeedback({
         type: 'error',
@@ -135,7 +132,8 @@ export default function PayrollPanel() {
       status: attStatus,
     })
     setFeedback({ type: 'success', text: 'Attendance / leave logged.' })
-    await loadAll()
+    invalidateCache(['/attendance/', '/payroll/'])
+    await loadAll(true)
   }
 
   const handleAddAdvance = async (e) => {
@@ -145,12 +143,13 @@ export default function PayrollPanel() {
       employee: Number(advEmp),
       amount: Number(advAmt).toFixed(2),
       reason: advReason,
-      issued_date: new Date().toISOString().slice(0, 10),
+      issued_date: getTodayIso(),
     })
     setAdvAmt('')
     setAdvReason('')
     setFeedback({ type: 'success', text: 'Salary advance recorded.' })
-    await loadAll()
+    invalidateCache(['/advances/', '/payroll/'])
+    await loadAll(true)
   }
 
   const handleLogDamage = async (e) => {
@@ -160,22 +159,25 @@ export default function PayrollPanel() {
       employee: Number(dmgEmp),
       damage_cost: Number(dmgCost).toFixed(2),
       description: dmgDesc,
-      incident_date: new Date().toISOString().slice(0, 10),
+      incident_date: getTodayIso(),
     })
     setDmgCost('')
     setDmgDesc('')
     setFeedback({ type: 'success', text: 'Damage incident logged (pending owner approval).' })
-    await loadAll()
+    invalidateCache(['/damages/', '/payroll/'])
+    await loadAll(true)
   }
 
   const handleApproveDamage = async (id) => {
     await apiClient.post(`/damages/${id}/approve/`)
-    await loadAll()
+    invalidateCache(['/damages/', '/payroll/'])
+    await loadAll(true)
   }
 
   const handleWaiveDamage = async (id) => {
     await apiClient.post(`/damages/${id}/waive/`)
-    await loadAll()
+    invalidateCache(['/damages/', '/payroll/'])
+    await loadAll(true)
   }
 
   const handleCreateStaffLogin = async (e) => {
@@ -191,7 +193,8 @@ export default function PayrollPanel() {
       setLoginUsername('')
       setLoginPassword('')
       setFeedback({ type: 'success', text: res.data.detail })
-      await loadAll()
+      invalidateCache(['/employees/'])
+      await loadAll(true)
     } catch (err) {
       setFeedback({
         type: 'error',
@@ -231,17 +234,11 @@ export default function PayrollPanel() {
             </p>
           </div>
           <div className="flex flex-wrap items-end gap-3">
-            <div>
-              <label className="mb-1 block text-[11px] font-semibold text-zinc-600">
-                Payroll Month
-              </label>
-              <input
-                type="month"
-                value={monthStr}
-                onChange={(e) => setMonthStr(e.target.value)}
-                className="rounded-lg border border-zinc-300 px-3 py-1.5 text-sm"
-              />
-            </div>
+            <TnjMonthPicker
+              label="Payroll Month"
+              value={monthStr}
+              onChange={setMonthStr}
+            />
             <div>
               <label className="mb-1 block text-[11px] font-semibold text-zinc-600">
                 Working Days in Month
@@ -413,11 +410,9 @@ export default function PayrollPanel() {
               </option>
             ))}
           </select>
-          <input
-            type="date"
+          <TnjDatePicker
             value={attDate}
-            onChange={(e) => setAttDate(e.target.value)}
-            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            onChange={(d) => setAttDate(d || getTodayIso())}
           />
           <select
             value={attStatus}

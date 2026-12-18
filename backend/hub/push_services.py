@@ -16,7 +16,8 @@ from django.db import close_old_connections, transaction
 from django.utils import timezone
 from pywebpush import WebPushException, webpush
 
-from .models import JobCard, JobCardActivityLog, PushSubscription
+from .models import Branch, JobCard, JobCardActivityLog, PushSubscription, UserRoleProfile
+from .permissions import get_hierarchy_role, get_user_branch
 
 logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
@@ -103,24 +104,77 @@ def _send_to_subscription_list(subs_data: list[dict], payload: dict) -> dict:
     return {"sent": sent, "removed": removed, "failed": failed}
 
 
+def _get_eligible_subscriptions(
+    *, is_alert_or_billing: bool, branch_id: int | None
+) -> list[dict]:
+    """
+    Resolve all active device subscriptions matching branch & notification rules:
+    - SUPER_ADMIN (HQ_ONLY default): receives HQ events (or branch_id=None).
+    - SUPER_ADMIN (ALL_BRANCHES): receives events from ALL branches (HQ + Franchises).
+    - FRANCHISE_OWNER (ASSIGNED_BRANCH): receives ONLY events from their own branch.
+    """
+    qs = PushSubscription.objects.filter(is_active=True, user__is_active=True).select_related(
+        "user", "user__role_profile", "user__role_profile__branch", "branch"
+    )
+    if not is_alert_or_billing:
+        qs = qs.filter(notification_mode=PushSubscription.NotificationMode.ALL_STAGES)
+
+    target_branch = Branch.objects.filter(id=branch_id).first() if branch_id else None
+    is_hq_event = target_branch is None or target_branch.is_headquarters
+
+    eligible: list[dict] = []
+    for sub in qs:
+        h_role = get_hierarchy_role(sub.user)
+        if h_role == UserRoleProfile.HierarchyRole.SUPER_ADMIN:
+            if sub.branch_scope == PushSubscription.BranchScope.ALL_BRANCHES or is_hq_event:
+                eligible.append(
+                    {
+                        "id": sub.id,
+                        "endpoint": sub.endpoint,
+                        "p256dh": sub.p256dh,
+                        "auth": sub.auth,
+                    }
+                )
+        elif h_role == UserRoleProfile.HierarchyRole.FRANCHISE_OWNER:
+            owner_branch_id = sub.branch_id or (
+                get_user_branch(sub.user).id if get_user_branch(sub.user) else None
+            )
+            if owner_branch_id and branch_id and owner_branch_id == branch_id:
+                eligible.append(
+                    {
+                        "id": sub.id,
+                        "endpoint": sub.endpoint,
+                        "p256dh": sub.p256dh,
+                        "auth": sub.auth,
+                    }
+                )
+    return eligible
+
+
 def dispatch_push_notification(
     *,
     title: str,
     body: str,
     event_type: str,
     url: str = "/",
+    branch_id: int | None = None,
     is_alert_or_billing: bool = False,
     sync: bool = False,
 ) -> dict | None:
-    """Queue a Web Push payload to eligible Super Admin subscriptions."""
-    qs = PushSubscription.objects.filter(is_active=True, user__is_active=True)
-    if not is_alert_or_billing:
-        qs = qs.filter(notification_mode=PushSubscription.NotificationMode.ALL_STAGES)
+    """Queue a Web Push payload to all eligible devices across Super Admins & Franchise Owners."""
+    subs_data = _get_eligible_subscriptions(
+        is_alert_or_billing=is_alert_or_billing,
+        branch_id=branch_id,
+    )
+    branch_tag = ""
+    if branch_id:
+        br = Branch.objects.filter(id=branch_id).only("code", "is_headquarters").first()
+        if br and not br.is_headquarters:
+            branch_tag = f"[{br.code}] "
 
-    subs_data = list(qs.values("id", "endpoint", "p256dh", "auth"))
     ist_str = timezone.now().astimezone(IST).strftime("%I:%M %p IST")
     payload = {
-        "title": title,
+        "title": f"{branch_tag}{title}",
         "body": f"{body} ({ist_str})",
         "event_type": event_type,
         "url": url,

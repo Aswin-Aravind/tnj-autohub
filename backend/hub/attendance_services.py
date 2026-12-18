@@ -221,6 +221,7 @@ def submit_super_admin_selfie(
             body=f"Selfie marked {record.get_gps_status_display()}{dist_txt}",
             event_type="ATTENDANCE_ALERT",
             url="/",
+            branch_id=branch.id if branch else None,
             is_alert_or_billing=True,
         )
 

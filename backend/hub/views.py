@@ -1,7 +1,18 @@
+from datetime import datetime as _dt
+
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import F, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+
+
+def _parse_date_param(raw: str | None):
+    if not raw:
+        return None
+    try:
+        return _dt.strptime(raw.strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return None
 from drf_spectacular.utils import OpenApiParameter, OpenApiTypes, extend_schema
 from rest_framework import status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
@@ -391,6 +402,32 @@ class JobCardViewSet(viewsets.ModelViewSet):
             qs = qs.exclude(
                 status__in=[JobCard.Status.DELIVERED, JobCard.Status.CANCELLED]
             )
+        date_val = _parse_date_param(self.request.query_params.get("date"))
+        date_from = _parse_date_param(self.request.query_params.get("date_from"))
+        date_to = _parse_date_param(self.request.query_params.get("date_to"))
+        date_field = self.request.query_params.get("date_field", "activity")
+        if date_val:
+            if date_field == "checked_in":
+                qs = qs.filter(checked_in_at__date=date_val)
+            elif date_field == "delivered":
+                qs = qs.filter(delivered_at__date=date_val)
+            else:
+                qs = qs.filter(
+                    Q(checked_in_at__date=date_val)
+                    | Q(delivered_at__date=date_val)
+                    | Q(completed_at__date=date_val)
+                )
+        else:
+            if date_from:
+                qs = qs.filter(
+                    Q(checked_in_at__date__gte=date_from)
+                    | Q(delivered_at__date__gte=date_from)
+                )
+            if date_to:
+                qs = qs.filter(
+                    Q(checked_in_at__date__lte=date_to)
+                    | Q(delivered_at__date__lte=date_to)
+                )
         return qs
 
     def perform_destroy(self, instance):
@@ -607,7 +644,20 @@ class AttendanceRecordViewSet(viewsets.ModelViewSet):
                     "marked_at": rec.marked_at.isoformat() if rec else None,
                     "requires_edit_reason": rec_over_24,
                     "edit_logs": (
-                        AttendanceRecordSerializer(rec).data["edit_logs"] if rec else []
+                        [
+                            {
+                                "id": log.id,
+                                "previous_status": log.previous_status,
+                                "new_status": log.new_status,
+                                "edit_reason": log.edit_reason,
+                                "edited_by": log.edited_by_id,
+                                "edited_by_name": actor_label(log.edited_by),
+                                "edited_at": log.edited_at.isoformat(),
+                            }
+                            for log in rec.edit_logs.all()
+                        ]
+                        if rec
+                        else []
                     ),
                 }
             )
@@ -699,11 +749,15 @@ class SalaryAdvanceViewSet(viewsets.ModelViewSet):
     permission_classes = [IsOwnerRole]
 
     def get_queryset(self):
-        return scope_queryset_by_branch(
+        qs = scope_queryset_by_branch(
             super().get_queryset(),
             self.request.user,
             self.request.query_params.get("branch_id"),
         )
+        date_val = _parse_date_param(self.request.query_params.get("date"))
+        if date_val:
+            qs = qs.filter(created_at__date=date_val)
+        return qs
 
     def perform_create(self, serializer):
         emp = serializer.validated_data["employee"]
@@ -718,11 +772,15 @@ class DamageIncidentViewSet(viewsets.ModelViewSet):
     permission_classes = [IsOwnerRole]
 
     def get_queryset(self):
-        return scope_queryset_by_branch(
+        qs = scope_queryset_by_branch(
             super().get_queryset(),
             self.request.user,
             self.request.query_params.get("branch_id"),
         )
+        date_val = _parse_date_param(self.request.query_params.get("date"))
+        if date_val:
+            qs = qs.filter(created_at__date=date_val)
+        return qs
 
     def perform_create(self, serializer):
         emp = serializer.validated_data["employee"]
@@ -732,6 +790,7 @@ class DamageIncidentViewSet(viewsets.ModelViewSet):
             body=f"Rs.{inc.damage_cost} — {inc.description[:80]} (Logged by {actor_label(self.request.user)})",
             event_type="DAMAGE_LOGGED",
             url="/",
+            branch_id=inc.branch_id,
             is_alert_or_billing=True,
         )
         if inc.job_card:
@@ -847,12 +906,14 @@ class ConsumableItemViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         branch = serializer.validated_data.get("branch") or get_user_branch(self.request.user) or Branch.objects.filter(is_headquarters=True).first()
+        activity_date = _parse_date_param(self.request.data.get("activity_date")) or timezone.localdate()
         item = serializer.save(branch=branch)
         StockMovementLog.objects.create(
             item=item,
             change_type=StockMovementLog.ChangeType.IN,
             quantity_change=item.current_stock,
             balance_after=item.current_stock,
+            activity_date=activity_date,
             reason="Opening stock registered by Super Admin",
             performed_by=self.request.user,
         )
@@ -871,6 +932,7 @@ class ConsumableItemViewSet(viewsets.ModelViewSet):
                 consumable_id=item.id,
                 quantity_added=serializer.validated_data["quantity_added"],
                 reason=serializer.validated_data.get("reason", "Restocked"),
+                activity_date=serializer.validated_data.get("activity_date"),
                 user=request.user,
             )
         except DjangoValidationError as exc:
@@ -891,6 +953,7 @@ class ConsumableItemViewSet(viewsets.ModelViewSet):
                 consumable_id=item.id,
                 new_quantity=serializer.validated_data["new_quantity"],
                 reason=serializer.validated_data["reason"],
+                activity_date=serializer.validated_data.get("activity_date"),
                 user=request.user,
             )
         except DjangoValidationError as exc:
@@ -911,6 +974,7 @@ class ConsumableItemViewSet(viewsets.ModelViewSet):
                 consumable_id=item.id,
                 job_card_id=serializer.validated_data.get("job_card_id"),
                 reason=serializer.validated_data.get("reason", "Opened new can"),
+                activity_date=serializer.validated_data.get("activity_date"),
                 user=request.user,
             )
         except DjangoValidationError as exc:
@@ -931,6 +995,7 @@ class ConsumableItemViewSet(viewsets.ModelViewSet):
                 consumable_id=item.id,
                 quantity_damaged=serializer.validated_data["quantity_damaged"],
                 reason=serializer.validated_data["reason"],
+                activity_date=serializer.validated_data.get("activity_date"),
                 user=request.user,
             )
         except DjangoValidationError as exc:
@@ -977,6 +1042,9 @@ class ConsumableUsageViewSet(viewsets.ReadOnlyModelViewSet):
         branch = get_user_branch(self.request.user)
         if get_hierarchy_role(self.request.user) != UserRoleProfile.HierarchyRole.SUPER_ADMIN and branch:
             qs = qs.filter(Q(job_card__branch=branch) | Q(job_card__branch__isnull=True))
+        date_val = _parse_date_param(self.request.query_params.get("date"))
+        if date_val:
+            qs = qs.filter(activity_date=date_val)
         return qs
 
 
@@ -1000,6 +1068,16 @@ class StockMovementLogViewSet(viewsets.ReadOnlyModelViewSet):
         change_type = self.request.query_params.get("change_type")
         if change_type:
             qs = qs.filter(change_type=change_type)
+        date_val = _parse_date_param(self.request.query_params.get("date"))
+        date_from = _parse_date_param(self.request.query_params.get("date_from"))
+        date_to = _parse_date_param(self.request.query_params.get("date_to"))
+        if date_val:
+            qs = qs.filter(activity_date=date_val)
+        else:
+            if date_from:
+                qs = qs.filter(activity_date__gte=date_from)
+            if date_to:
+                qs = qs.filter(activity_date__lte=date_to)
         return qs
 
 
@@ -1080,7 +1158,8 @@ class HomeDashboardView(APIView):
         if get_hierarchy_role(request.user) == UserRoleProfile.HierarchyRole.SUPER_ADMIN:
             b_param = request.query_params.get("branch_id")
             branch = Branch.objects.filter(id=int(b_param)).first() if (b_param and b_param.isdigit()) else None
-        return Response(get_home_dashboard_summary(branch=branch))
+        target_date = _parse_date_param(request.query_params.get("date"))
+        return Response(get_home_dashboard_summary(branch=branch, target_date=target_date))
 
 
 class EnquiryViewSet(viewsets.ModelViewSet):
@@ -1099,6 +1178,20 @@ class EnquiryViewSet(viewsets.ModelViewSet):
         status_filter = self.request.query_params.get("status")
         if status_filter:
             qs = qs.filter(status=status_filter)
+        date_val = _parse_date_param(self.request.query_params.get("date"))
+        date_from = _parse_date_param(self.request.query_params.get("date_from"))
+        date_to = _parse_date_param(self.request.query_params.get("date_to"))
+        if date_val:
+            qs = qs.filter(Q(follow_up_date=date_val) | Q(created_at__date=date_val))
+        else:
+            if date_from:
+                qs = qs.filter(
+                    Q(follow_up_date__gte=date_from) | Q(created_at__date__gte=date_from)
+                )
+            if date_to:
+                qs = qs.filter(
+                    Q(follow_up_date__lte=date_to) | Q(created_at__date__lte=date_to)
+                )
         return qs
 
     def perform_create(self, serializer):
@@ -1124,6 +1217,16 @@ class CashbookTransactionViewSet(viewsets.ModelViewSet):
         tx_type = self.request.query_params.get("tx_type")
         if tx_type:
             qs = qs.filter(tx_type=tx_type)
+        date_val = _parse_date_param(self.request.query_params.get("date"))
+        date_from = _parse_date_param(self.request.query_params.get("date_from"))
+        date_to = _parse_date_param(self.request.query_params.get("date_to"))
+        if date_val:
+            qs = qs.filter(tx_date=date_val)
+        else:
+            if date_from:
+                qs = qs.filter(tx_date__gte=date_from)
+            if date_to:
+                qs = qs.filter(tx_date__lte=date_to)
         return qs
 
     def perform_create(self, serializer):
@@ -1139,7 +1242,17 @@ class CashbookTransactionViewSet(viewsets.ModelViewSet):
         if get_hierarchy_role(request.user) == UserRoleProfile.HierarchyRole.SUPER_ADMIN:
             b_param = request.query_params.get("branch_id")
             branch = Branch.objects.filter(id=int(b_param)).first() if (b_param and b_param.isdigit()) else None
-        return Response(get_cashbook_summary(branch=branch))
+        target_date = _parse_date_param(request.query_params.get("date"))
+        date_from = _parse_date_param(request.query_params.get("date_from"))
+        date_to = _parse_date_param(request.query_params.get("date_to"))
+        return Response(
+            get_cashbook_summary(
+                branch=branch,
+                target_date=target_date,
+                date_from=date_from,
+                date_to=date_to,
+            )
+        )
 
 
 class EstimateViewSet(viewsets.ModelViewSet):
@@ -1150,11 +1263,15 @@ class EstimateViewSet(viewsets.ModelViewSet):
     permission_classes = [IsOwnerRole]
 
     def get_queryset(self):
-        return scope_queryset_by_branch(
+        qs = scope_queryset_by_branch(
             super().get_queryset(),
             self.request.user,
             self.request.query_params.get("branch_id"),
         )
+        date_val = _parse_date_param(self.request.query_params.get("date"))
+        if date_val:
+            qs = qs.filter(created_at__date=date_val)
+        return qs
 
     def perform_destroy(self, instance):
         instance.soft_delete(self.request.user)
@@ -1224,6 +1341,9 @@ class PickupDropRequestViewSet(viewsets.ModelViewSet):
         req_type = self.request.query_params.get("request_type")
         if req_type:
             qs = qs.filter(request_type=req_type)
+        date_val = _parse_date_param(self.request.query_params.get("date"))
+        if date_val:
+            qs = qs.filter(scheduled_at__date=date_val)
         return qs
 
     def perform_create(self, serializer):
@@ -1255,13 +1375,16 @@ class WarrantyTrackerViewSet(viewsets.ReadOnlyModelViewSet):
         branch = get_user_branch(self.request.user)
         if get_hierarchy_role(self.request.user) != UserRoleProfile.HierarchyRole.SUPER_ADMIN and branch:
             qs = qs.filter(Q(job_card__branch=branch) | Q(job_card__branch__isnull=True))
+        date_val = _parse_date_param(self.request.query_params.get("date"))
+        if date_val:
+            qs = qs.filter(activity_date=date_val)
         return qs
 
 
 class VapidPublicKeyView(APIView):
-    """Return configured VAPID public key for Super Admin Web Push subscriptions."""
+    """Return configured VAPID public key for Super Admins & Franchise Owners."""
 
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsOwnerRole]
 
     @extend_schema(responses={200: OpenApiTypes.OBJECT})
     def get(self, request):
@@ -1270,24 +1393,43 @@ class VapidPublicKeyView(APIView):
 
 
 class PushSubscriptionViewSet(viewsets.ModelViewSet):
-    """Super Admin browser push subscription CRUD."""
+    """Multi-device browser push subscription CRUD (Super Admins & Franchise Owners)."""
 
-    queryset = PushSubscription.objects.select_related("user").all()
+    queryset = PushSubscription.objects.select_related("user", "branch").all()
     serializer_class = PushSubscriptionSerializer
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsOwnerRole]
     pagination_class = None
 
     def get_queryset(self):
         return super().get_queryset().filter(user=self.request.user)
 
+    def _resolve_scope(self, request, requested_scope: str | None):
+        if get_hierarchy_role(request.user) == UserRoleProfile.HierarchyRole.SUPER_ADMIN:
+            scope = (
+                requested_scope
+                if requested_scope
+                in {
+                    PushSubscription.BranchScope.HQ_ONLY,
+                    PushSubscription.BranchScope.ALL_BRANCHES,
+                }
+                else PushSubscription.BranchScope.HQ_ONLY
+            )
+            return scope, None
+        return PushSubscription.BranchScope.ASSIGNED_BRANCH, get_user_branch(request.user)
+
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         endpoint = serializer.validated_data["endpoint"]
+        scope, branch = self._resolve_scope(
+            request, serializer.validated_data.get("branch_scope")
+        )
         sub, created = PushSubscription.objects.update_or_create(
             endpoint=endpoint,
             defaults={
                 "user": request.user,
+                "branch": branch,
+                "branch_scope": scope,
                 "p256dh": serializer.validated_data["p256dh"],
                 "auth": serializer.validated_data["auth"],
                 "device_label": serializer.validated_data.get("device_label", ""),
@@ -1302,11 +1444,18 @@ class PushSubscriptionViewSet(viewsets.ModelViewSet):
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 
+    def perform_update(self, serializer):
+        scope, branch = self._resolve_scope(
+            self.request,
+            serializer.validated_data.get("branch_scope", serializer.instance.branch_scope),
+        )
+        serializer.save(branch_scope=scope, branch=branch)
+
 
 class TestPushView(APIView):
-    """Send an immediate test lock-screen push notification to the signed-in Super Admin."""
+    """Send an immediate test lock-screen push notification to the signed-in Owner/Super Admin."""
 
-    permission_classes = [IsSuperAdmin]
+    permission_classes = [IsOwnerRole]
 
     @extend_schema(request=None, responses={200: OpenApiTypes.OBJECT})
     def post(self, request):

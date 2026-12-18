@@ -10,32 +10,39 @@ import {
   ShieldCheck,
   Users,
 } from 'lucide-react'
-import apiClient from '../api/client'
+import { cachedGet, getCachedSnapshot } from '../api/cache'
 import LoadingSpinner from './LoadingSpinner'
 
 export default function AnalyticsPanel() {
-  const [data, setData] = useState(null)
-  const [warranties, setWarranties] = useState([])
-  const [loading, setLoading] = useState(true)
+  const [data, setData] = useState(() => getCachedSnapshot('/analytics/executive/'))
+  const [warranties, setWarranties] = useState(() => {
+    const snap = getCachedSnapshot('/warranties/')
+    return snap?.results || snap || []
+  })
+  const [loading, setLoading] = useState(() => !getCachedSnapshot('/analytics/executive/'))
 
-  const loadAnalytics = async () => {
-    setLoading(true)
+  const loadAnalytics = async (force = false) => {
+    if (!getCachedSnapshot('/analytics/executive/')) setLoading(true)
     try {
-      const [res, warRes] = await Promise.all([
-        apiClient.get('/analytics/executive/'),
-        apiClient.get('/warranties/'),
+      const [execData, warData] = await Promise.all([
+        cachedGet('/analytics/executive/', { ttlMs: 20000, force, onUpdate: setData }),
+        cachedGet('/warranties/', {
+          ttlMs: 30000,
+          force,
+          onUpdate: (d) => setWarranties(d?.results || d || []),
+        }),
       ])
-      setData(res.data)
-      setWarranties(warRes.data?.results || warRes.data || [])
+      setData(execData)
+      setWarranties(warData?.results || warData || [])
     } catch {
-      setData(null)
+      if (!data) setData(null)
     } finally {
       setLoading(false)
     }
   }
 
   useEffect(() => {
-    loadAnalytics()
+    loadAnalytics(false)
   }, [])
 
   if (loading && !data) {
@@ -76,7 +83,7 @@ export default function AnalyticsPanel() {
         </div>
         <button
           type="button"
-          onClick={loadAnalytics}
+          onClick={() => loadAnalytics(true)}
           className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />

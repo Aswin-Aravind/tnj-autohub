@@ -268,6 +268,7 @@ def _notify_if_low_stock(item: ConsumableItem, actor=None) -> None:
             ),
             event_type="LOW_STOCK",
             url="/",
+            branch_id=item.branch_id,
             is_alert_or_billing=True,
         )
 
@@ -279,10 +280,12 @@ def log_consumable_usage(
     job_card_id: int,
     quantity_used: Decimal,
     notes: str = "",
+    activity_date=None,
     user=None,
 ) -> ConsumableUsage:
     if quantity_used <= Decimal("0.00"):
         raise ValidationError("quantity_used must be greater than zero.")
+    event_date = activity_date or timezone.localdate()
 
     item = ConsumableItem.objects.select_for_update().get(pk=consumable_id)
     if item.item_type == ConsumableItem.ItemType.UTENSIL_TOOL:
@@ -306,6 +309,7 @@ def log_consumable_usage(
         consumable=item,
         job_card=job_card,
         quantity_used=quantity_used,
+        activity_date=event_date,
         notes=notes[:255],
         performed_by=actor,
     )
@@ -315,6 +319,7 @@ def log_consumable_usage(
         quantity_change=-quantity_used.quantize(Decimal("0.01")),
         balance_after=item.current_stock,
         job_card=job_card,
+        activity_date=event_date,
         reason=notes.strip() or f"Used on {job_card.job_number} ({job_card.vehicle.registration_number})",
         performed_by=actor,
     )
@@ -334,6 +339,7 @@ def open_new_chemical_can(
     consumable_id: int,
     job_card_id: int | None = None,
     reason: str = "Opened new can / bottle",
+    activity_date=None,
     user=None,
 ) -> StockMovementLog:
     item = ConsumableItem.objects.select_for_update().get(pk=consumable_id)
@@ -351,12 +357,14 @@ def open_new_chemical_can(
     item.save(update_fields=["current_stock", "updated_at"])
 
     job_card = JobCard.objects.filter(pk=job_card_id).first() if job_card_id else None
+    event_date = activity_date or timezone.localdate()
     actor = user if (user and getattr(user, "is_authenticated", False)) else None
     if job_card:
         ConsumableUsage.objects.create(
             consumable=item,
             job_card=job_card,
             quantity_used=deduct_qty,
+            activity_date=event_date,
             notes=reason[:255],
             performed_by=actor,
         )
@@ -373,6 +381,7 @@ def open_new_chemical_can(
         quantity_change=-deduct_qty.quantize(Decimal("0.01")),
         balance_after=item.current_stock,
         job_card=job_card,
+        activity_date=event_date,
         reason=reason.strip() or "Opened new can",
         performed_by=actor,
     )
@@ -386,6 +395,7 @@ def report_damaged_utensil(
     consumable_id: int,
     quantity_damaged: Decimal,
     reason: str,
+    activity_date=None,
     user=None,
 ) -> StockMovementLog:
     if quantity_damaged <= Decimal("0.00"):
@@ -408,6 +418,7 @@ def report_damaged_utensil(
         change_type=StockMovementLog.ChangeType.DAMAGED,
         quantity_change=-quantity_damaged.quantize(Decimal("0.01")),
         balance_after=item.current_stock,
+        activity_date=activity_date or timezone.localdate(),
         reason=reason.strip(),
         performed_by=actor,
     )
@@ -421,6 +432,7 @@ def restock_consumable(
     consumable_id: int,
     quantity_added: Decimal,
     reason: str = "Restocked by Super Admin",
+    activity_date=None,
     user=None,
 ) -> ConsumableItem:
     if quantity_added <= Decimal("0.00"):
@@ -435,6 +447,7 @@ def restock_consumable(
         change_type=StockMovementLog.ChangeType.IN,
         quantity_change=quantity_added.quantize(Decimal("0.01")),
         balance_after=item.current_stock,
+        activity_date=activity_date or timezone.localdate(),
         reason=reason.strip() or "Restocked",
         performed_by=actor,
     )
@@ -447,6 +460,7 @@ def adjust_consumable_stock(
     consumable_id: int,
     new_quantity: Decimal,
     reason: str,
+    activity_date=None,
     user=None,
 ) -> ConsumableItem:
     if new_quantity < Decimal("0.00"):
@@ -464,6 +478,7 @@ def adjust_consumable_stock(
         change_type=StockMovementLog.ChangeType.ADJUSTED,
         quantity_change=delta,
         balance_after=item.current_stock,
+        activity_date=activity_date or timezone.localdate(),
         reason=reason.strip(),
         performed_by=actor,
     )

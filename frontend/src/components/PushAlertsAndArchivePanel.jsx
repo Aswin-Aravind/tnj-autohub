@@ -12,6 +12,7 @@ import {
   UserPlus,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import { TnjDatePicker } from './TnjCalendar'
 import LoadingSpinner from './LoadingSpinner'
 import {
   disablePhoneAlerts,
@@ -29,14 +30,18 @@ const CATEGORIES = [
   { id: 'STOCK_MOVEMENTS', label: 'Stock Movements' },
 ]
 
-export default function PushAlertsAndArchivePanel({ isSuperAdmin = false }) {
+export default function PushAlertsAndArchivePanel({
+  isSuperAdmin = false,
+  branchName = 'My Branch',
+}) {
   const [subTab, setSubTab] = useState('records')
   const [feedback, setFeedback] = useState(null)
 
-  // Web Push Alerts (Super Admin only)
+  // Web Push Alerts (All devices for Super Admins & Branch Franchise Owners)
   const [subs, setSubs] = useState([])
   const [browserSubActive, setBrowserSubActive] = useState(false)
   const [notifMode, setNotifMode] = useState('ALL_STAGES')
+  const [branchScope, setBranchScope] = useState('HQ_ONLY')
   const [pushBusy, setPushBusy] = useState(false)
 
   // Dated Archive & Deleted Vault
@@ -77,19 +82,24 @@ export default function PushAlertsAndArchivePanel({ isSuperAdmin = false }) {
     }
   }
 
-  const loadSuperAdminConfig = async () => {
-    if (!isSuperAdmin) return
+  const loadAlertAndBranchConfig = async () => {
     try {
-      const [subRes, brRes, browserSub] = await Promise.all([
-        apiClient.get('/push/subscriptions/'),
-        apiClient.get('/branches/'),
-        getBrowserPushSubscription(),
-      ])
-      setSubs(subRes.data || [])
-      const brList = brRes.data || []
-      setBranches(brList)
-      if (!accBranchId && brList[0]) setAccBranchId(String(brList[0].id))
+      const requests = [apiClient.get('/push/subscriptions/'), getBrowserPushSubscription()]
+      if (isSuperAdmin) requests.push(apiClient.get('/branches/'))
+      const [subRes, browserSub, brRes] = await Promise.all(requests)
+      const subList = subRes.data || []
+      setSubs(subList)
       setBrowserSubActive(Boolean(browserSub))
+      const current = subList.find((s) => s.endpoint === browserSub?.endpoint)
+      if (current) {
+        setNotifMode(current.notification_mode)
+        if (isSuperAdmin) setBranchScope(current.branch_scope)
+      }
+      if (isSuperAdmin && brRes) {
+        const brList = brRes.data || []
+        setBranches(brList)
+        if (!accBranchId && brList[0]) setAccBranchId(String(brList[0].id))
+      }
     } catch {
       // Ignore if endpoint inaccessible
     }
@@ -100,9 +110,7 @@ export default function PushAlertsAndArchivePanel({ isSuperAdmin = false }) {
   }, [category, onlyDeleted, isSuperAdmin])
 
   useEffect(() => {
-    if (isSuperAdmin) {
-      loadSuperAdminConfig()
-    }
+    loadAlertAndBranchConfig()
   }, [isSuperAdmin])
 
   const handleToggleAlerts = async () => {
@@ -114,18 +122,35 @@ export default function PushAlertsAndArchivePanel({ isSuperAdmin = false }) {
         const matching = subs.find((s) => s.endpoint === currentSub?.endpoint)
         await disablePhoneAlerts(matching?.id || null)
         setBrowserSubActive(false)
-        setFeedback({ type: 'success', text: 'Phone lock-screen alerts disabled for this device.' })
+        setFeedback({ type: 'success', text: 'Alerts disabled for this device.' })
       } else {
-        await enablePhoneAlerts({ notificationMode: notifMode })
+        await enablePhoneAlerts({
+          notificationMode: notifMode,
+          branchScope: isSuperAdmin ? branchScope : 'ASSIGNED_BRANCH',
+        })
         setBrowserSubActive(true)
         setFeedback({
           type: 'success',
-          text: 'Phone lock-screen alerts enabled! Tap Test Notification to verify.',
+          text: 'Alerts enabled on this device! Tap Test Notification to verify.',
         })
       }
-      await loadSuperAdminConfig()
+      await loadAlertAndBranchConfig()
     } catch (err) {
-      setFeedback({ type: 'error', text: err.message || 'Could not update phone alerts.' })
+      setFeedback({ type: 'error', text: err.message || 'Could not update alerts.' })
+    } finally {
+      setPushBusy(false)
+    }
+  }
+
+  const handleUpdateSubscriptionPrefs = async (subId, patchData) => {
+    setPushBusy(true)
+    setFeedback(null)
+    try {
+      await apiClient.patch(`/push/subscriptions/${subId}/`, patchData)
+      setFeedback({ type: 'success', text: 'Device alert preferences updated.' })
+      await loadAlertAndBranchConfig()
+    } catch {
+      setFeedback({ type: 'error', text: 'Could not update device preferences.' })
     } finally {
       setPushBusy(false)
     }
@@ -217,33 +242,31 @@ export default function PushAlertsAndArchivePanel({ isSuperAdmin = false }) {
           <FolderSearch className="h-4 w-4" />
           Dated Records {isSuperAdmin ? '& Deleted Vault' : ''}
         </button>
+        <button
+          type="button"
+          onClick={() => setSubTab('alerts')}
+          className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-bold ${
+            subTab === 'alerts'
+              ? 'bg-zinc-950 text-yellow-400'
+              : 'border border-zinc-300 bg-white text-zinc-700'
+          }`}
+        >
+          <Bell className="h-4 w-4" />
+          Alerts (Any Device)
+        </button>
         {isSuperAdmin && (
-          <>
-            <button
-              type="button"
-              onClick={() => setSubTab('alerts')}
-              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-bold ${
-                subTab === 'alerts'
-                  ? 'bg-zinc-950 text-yellow-400'
-                  : 'border border-zinc-300 bg-white text-zinc-700'
-              }`}
-            >
-              <Bell className="h-4 w-4" />
-              Phone Alerts (Push)
-            </button>
-            <button
-              type="button"
-              onClick={() => setSubTab('branches')}
-              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-bold ${
-                subTab === 'branches'
-                  ? 'bg-zinc-950 text-yellow-400'
-                  : 'border border-zinc-300 bg-white text-zinc-700'
-              }`}
-            >
-              <Building2 className="h-4 w-4" />
-              Branches &amp; Partner Logins
-            </button>
-          </>
+          <button
+            type="button"
+            onClick={() => setSubTab('branches')}
+            className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-bold ${
+              subTab === 'branches'
+                ? 'bg-zinc-950 text-yellow-400'
+                : 'border border-zinc-300 bg-white text-zinc-700'
+            }`}
+          >
+            <Building2 className="h-4 w-4" />
+            Branches &amp; Partner Logins
+          </button>
         )}
       </div>
 
@@ -299,17 +322,17 @@ export default function PushAlertsAndArchivePanel({ isSuperAdmin = false }) {
               {isSuperAdmin && onlyDeleted && <option value="QUOTES">Deleted Quotes</option>}
               {isSuperAdmin && onlyDeleted && <option value="LEADS">Deleted Leads</option>}
             </select>
-            <input
-              type="date"
+            <TnjDatePicker
+              clearable
+              placeholder="From Date"
               value={dateFrom}
-              onChange={(e) => setDateFrom(e.target.value)}
-              className="rounded-lg border border-zinc-300 px-3 py-2 text-sm"
+              onChange={setDateFrom}
             />
-            <input
-              type="date"
+            <TnjDatePicker
+              clearable
+              placeholder="To Date"
               value={dateTo}
-              onChange={(e) => setDateTo(e.target.value)}
-              className="rounded-lg border border-zinc-300 px-3 py-2 text-sm"
+              onChange={setDateTo}
             />
             <div className="flex gap-1.5">
               <input
@@ -386,19 +409,41 @@ export default function PushAlertsAndArchivePanel({ isSuperAdmin = false }) {
         </section>
       )}
 
-      {isSuperAdmin && subTab === 'alerts' && (
+      {subTab === 'alerts' && (
         <div className="grid gap-6 lg:grid-cols-2">
           <section className="space-y-4 rounded-xl border border-zinc-200 bg-white p-5 shadow-xs">
             <h2 className="flex items-center gap-2 text-lg font-bold text-zinc-950">
               <Smartphone className="h-5 w-5 text-yellow-500" />
-              Super Admin Lock-Screen Alerts
+              {isSuperAdmin ? 'Super Admin Alerts (Any Device)' : `Branch Alerts (${branchName})`}
             </h2>
             <p className="text-xs text-zinc-600">
-              Receive real browser push notifications on your phone even when the tab is closed — no SMS cost.
+              {isSuperAdmin
+                ? 'Enable on every phone, tablet, or laptop you use. Defaults to HQ activities; switch to All Branches anytime as you expand.'
+                : `Receive live alerts on any of your devices strictly for ${branchName} shop activities.`}
             </p>
             <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-900">
               On iPhone Safari: tap <strong>Share &rarr; Add to Home Screen</strong> first, then open the saved app to enable alerts.
             </div>
+
+            {isSuperAdmin ? (
+              <div>
+                <label className="mb-1 block text-xs font-bold text-zinc-700">
+                  Branch Scope
+                </label>
+                <select
+                  value={branchScope}
+                  onChange={(e) => setBranchScope(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="HQ_ONLY">HQ Activities Only (Default)</option>
+                  <option value="ALL_BRANCHES">All Branches (HQ + All Franchises)</option>
+                </select>
+              </div>
+            ) : (
+              <div className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs font-semibold text-zinc-800">
+                Branch Lock: Notifications enabled only for <strong>{branchName}</strong>.
+              </div>
+            )}
 
             <div>
               <label className="mb-1 block text-xs font-bold text-zinc-700">
@@ -429,11 +474,11 @@ export default function PushAlertsAndArchivePanel({ isSuperAdmin = false }) {
               >
                 {browserSubActive ? (
                   <>
-                    <BellOff className="h-4 w-4" /> Disable Phone Alerts
+                    <BellOff className="h-4 w-4" /> Disable on This Device
                   </>
                 ) : (
                   <>
-                    <Bell className="h-4 w-4" /> Enable Phone Alerts
+                    <Bell className="h-4 w-4" /> Enable on This Device
                   </>
                 )}
               </button>
@@ -451,30 +496,47 @@ export default function PushAlertsAndArchivePanel({ isSuperAdmin = false }) {
 
           <section className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs">
             <h3 className="mb-3 text-base font-bold text-zinc-950">
-              Your Registered Alert Devices ({subs.length})
+              Your Registered Devices ({subs.length})
             </h3>
             {subs.length === 0 ? (
               <p className="py-6 text-center text-sm text-zinc-400">
-                No phone or browser registered yet. Click &ldquo;Enable Phone Alerts&rdquo; on your device.
+                No phone, tablet, or computer registered yet. Click &ldquo;Enable on This Device&rdquo; above.
               </p>
             ) : (
               <div className="space-y-2.5">
                 {subs.map((s) => (
                   <div
                     key={s.id}
-                    className="flex items-center justify-between rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs"
                   >
                     <div>
                       <p className="font-bold text-zinc-950">{s.device_label || 'Browser Device'}</p>
                       <p className="text-[11px] text-zinc-500">
                         {s.notification_mode === 'ALL_STAGES'
-                          ? 'All Job Stages & Alerts'
-                          : 'Check-In, Billing & Exceptions'}
+                          ? 'All Stages & Alerts'
+                          : 'Check-In, Billing & Exceptions'}{' '}
+                        &bull; {s.branch_scope_label}
                       </p>
                     </div>
-                    <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 font-bold text-emerald-800">
-                      Active
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {isSuperAdmin && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUpdateSubscriptionPrefs(s.id, {
+                              branch_scope:
+                                s.branch_scope === 'ALL_BRANCHES' ? 'HQ_ONLY' : 'ALL_BRANCHES',
+                            })
+                          }
+                          className="rounded border border-zinc-300 bg-white px-2 py-1 text-[10px] font-bold text-zinc-800 hover:bg-zinc-100"
+                        >
+                          {s.branch_scope === 'ALL_BRANCHES' ? 'Switch to HQ Only' : 'Include All Branches'}
+                        </button>
+                      )}
+                      <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 font-bold text-emerald-800">
+                        Active
+                      </span>
+                    </div>
                   </div>
                 ))}
               </div>

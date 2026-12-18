@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { KeyRound, Loader2, Shield, UserCheck } from 'lucide-react'
 import apiClient, { setStoredAuth } from '../api/client'
+import { cachedGet, clearApiCache } from '../api/cache'
 
 export default function LoginScreen({ onLoggedIn }) {
   const [username, setUsername] = useState('')
@@ -16,8 +17,14 @@ export default function LoginScreen({ onLoggedIn }) {
         username: u.trim(),
         password: p,
       })
+      clearApiCache()
       setStoredAuth(res.data)
       onLoggedIn(res.data)
+      // Warm frequently used endpoints silently in background
+      cachedGet('/dashboard/home/', { ttlMs: 15000 }).catch(() => {})
+      cachedGet('/services/', { ttlMs: 300000 }).catch(() => {})
+      cachedGet('/employees/', { ttlMs: 120000 }).catch(() => {})
+      cachedGet('/bays/', { ttlMs: 120000 }).catch(() => {})
     } catch (err) {
       setError(
         err.response?.data?.detail || 'Login failed. Check your username/phone and password.'

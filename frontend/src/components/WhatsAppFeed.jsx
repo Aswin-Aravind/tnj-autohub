@@ -9,6 +9,7 @@ import {
   Users,
 } from 'lucide-react'
 import apiClient from '../api/client'
+import { cachedGet, getCachedSnapshot, invalidateCache } from '../api/cache'
 import LoadingSpinner from './LoadingSpinner'
 
 const AUDIENCES = [
@@ -19,9 +20,15 @@ const AUDIENCES = [
 ]
 
 export default function WhatsAppFeed() {
-  const [logs, setLogs] = useState([])
-  const [campaigns, setCampaigns] = useState([])
-  const [loading, setLoading] = useState(true)
+  const [logs, setLogs] = useState(() => {
+    const s = getCachedSnapshot('/whatsapp-logs/')
+    return s?.results || s || []
+  })
+  const [campaigns, setCampaigns] = useState(() => {
+    const s = getCachedSnapshot('/campaigns/')
+    return s?.results || s || []
+  })
+  const [loading, setLoading] = useState(() => !getCachedSnapshot('/whatsapp-logs/'))
 
   // Broadcast builder
   const [title, setTitle] = useState('')
@@ -36,24 +43,24 @@ export default function WhatsAppFeed() {
   const [optKeyword, setOptKeyword] = useState('STOP')
   const [feedback, setFeedback] = useState(null)
 
-  const loadAll = async () => {
-    setLoading(true)
+  const loadAll = async (force = false) => {
+    if (!getCachedSnapshot('/whatsapp-logs/') && logs.length === 0) setLoading(true)
     try {
-      const [logRes, campRes] = await Promise.all([
-        apiClient.get('/whatsapp-logs/'),
-        apiClient.get('/campaigns/'),
+      const [logData, campData] = await Promise.all([
+        cachedGet('/whatsapp-logs/', { ttlMs: 15000, force, onUpdate: (d) => setLogs(d?.results || d || []) }),
+        cachedGet('/campaigns/', { ttlMs: 15000, force, onUpdate: (d) => setCampaigns(d?.results || d || []) }),
       ])
-      setLogs(logRes.data?.results || logRes.data || [])
-      setCampaigns(campRes.data?.results || campRes.data || [])
+      setLogs(logData?.results || logData || [])
+      setCampaigns(campData?.results || campData || [])
     } catch {
-      setLogs([])
+      if (logs.length === 0) setLogs([])
     } finally {
       setLoading(false)
     }
   }
 
   useEffect(() => {
-    loadAll()
+    loadAll(false)
   }, [])
 
   useEffect(() => {
@@ -79,7 +86,8 @@ export default function WhatsAppFeed() {
         type: 'success',
         text: `Campaign "${dispatched.data.title}" dispatched: ${dispatched.data.sent_count} sent, ${dispatched.data.skipped_opt_out_count} opted-out skipped, ${dispatched.data.queued_count} queued.`,
       })
-      await loadAll()
+      invalidateCache(['/whatsapp-logs/', '/campaigns/'])
+      await loadAll(true)
     } catch {
       setFeedback({ type: 'error', text: 'Failed to launch offer campaign.' })
     }
@@ -87,7 +95,8 @@ export default function WhatsAppFeed() {
 
   const handleProcessQueued = async (campId) => {
     await apiClient.post(`/campaigns/${campId}/process-queued/`)
-    await loadAll()
+    invalidateCache(['/whatsapp-logs/', '/campaigns/'])
+    await loadAll(true)
   }
 
   const handleOptOut = async (e) => {
